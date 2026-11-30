@@ -126,6 +126,18 @@ class NativeShellTests(unittest.TestCase):
                 self.assertEqual(execute.call_args.args[1], ["/native/claude", *expected])
                 self.assertEqual(execute.call_args.args[2], dict(os.environ))
 
+    def test_piped_auth_status_uses_selected_profile_with_terminal_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = app.Store(Path(directory) / "private")
+            profile = store.add("claude", "work")
+            with patch.dict(os.environ, {"AI_SUB_HOME": str(store.home)}), \
+                 patch.object(sys.stdin, "isatty", return_value=True), \
+                 patch.object(sys.stdout, "isatty", return_value=False), \
+                 patch.object(app, "binary", return_value="/native/claude"), \
+                 patch.object(os, "execvpe") as execute:
+                native.launch("claude", ["auth", "status", "--json"])
+            self.assertEqual(execute.call_args.args[2]["CLAUDE_CONFIG_DIR"], profile["home"])
+
     def test_redirected_streams_do_not_wrap_a_worker(self):
         for stdin, stdout in ((False, True), (True, False), (False, False)):
             with self.subTest(stdin=stdin, stdout=stdout), \

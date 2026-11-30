@@ -47,11 +47,13 @@ def launch(provider, extra):
     # Login must work before identity checks and handoff argument validation.
     # Use the same profile as interactive sessions, including for auth status
     # and logout; authenticating the native default home cannot repair it.
-    interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    auth = extra[:1] in (["login"], ["auth"])
-    if provider == "claude" and interactive and auth:
-        extra = ["auth", *extra] if extra[0] == "login" else extra
-        if len(extra) > 1 and not any(arg in ("--help", "-h") for arg in extra):
+    if provider == "claude":
+        if extra[:1] == ["login"] and sys.stdin.isatty():
+            extra = ["auth", *extra]
+        auth = extra[:2] in (["auth", "login"], ["auth", "status"], ["auth", "logout"])
+        # A terminal user can pipe status to jq without querying a different account.
+        routed = sys.stdin.isatty() and (sys.stdout.isatty() or extra[:2] == ["auth", "status"])
+        if auth and routed and not any(arg in ("--help", "-h") for arg in extra):
             store = app.Store()
             profile = store.profile(provider)
             if extra[1] == "login":

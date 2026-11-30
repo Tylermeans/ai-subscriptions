@@ -28,6 +28,29 @@ class SubscriptionTests(unittest.TestCase):
     def profile(self, provider="codex", name="personal", email=None):
         return self.store.add(provider, name, email=email)
 
+    def test_terminal_picker_changes_default_only_for_use(self):
+        personal = self.profile("claude", "personal")
+        work = self.profile("claude", "work", "work@example.com")
+        with patch.dict(os.environ, {"AI_SUB_HOME": str(self.store.home)}), \
+             contextlib.redirect_stdout(io.StringIO()) as output, \
+             patch.object(sys.stdin, "isatty", return_value=True), \
+             patch.object(sys.stdout, "isatty", return_value=True), \
+             patch("builtins.input", side_effect=["2", "", "1"]), \
+             patch.object(app, "identity") as verify, \
+             patch.object(app, "session_command", return_value=(["/native/claude"], {})) as command, \
+             patch.object(os, "execvpe"):
+            app.main(["use", "claude"])
+            self.assertEqual(self.store.profile("claude"), work)
+            app.main(["use", "claude"])
+            self.assertEqual(self.store.profile("claude"), work)
+            verify.assert_not_called()
+            app.main(["run", "claude", "--pick", "--", "my prompt"])
+            self.assertEqual(self.store.profile("claude"), work)
+            verify.assert_called_once()
+            self.assertEqual(command.call_args.args[1:], (personal, ["my prompt"]))
+        self.assertIn("personal (current default)", output.getvalue())
+        self.assertIn("work@example.com", output.getvalue())
+
     def windows(self, short=20, week=40, reset=None):
         reset = reset or time.time() + 3600
         return [app.window("five_hour", short, reset, 300),

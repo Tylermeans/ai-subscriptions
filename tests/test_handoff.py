@@ -482,8 +482,11 @@ class HandoffTests(unittest.TestCase):
                 self.save(self.two, 10)
                 with self.run.edit() as state:
                     state["fault"] = "Session directory changed; automatic handoff suspended."
-                with self.assertRaisesRegex(app.UserError, "suspended"):
-                    h.request_switch(self.store, "codex/two")
+                with patch.object(app, "identity") as verify, patch.object(app, "refresh") as refresh:
+                    with self.assertRaisesRegex(app.UserError, "suspended"):
+                        h.request_switch(self.store, "codex/two")
+                    verify.assert_not_called()
+                    refresh.assert_not_called()
                 with self.run.edit() as state:
                     state["fault"] = None
                 h.request_switch(self.store, "codex/two")

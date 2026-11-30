@@ -224,6 +224,8 @@ Open a new terminal. The commands are ready automatically:
 
 ```sh
 ai-sub use claude work          # choose a saved account; does not log in/out
+ai-sub use claude               # pick the default from a terminal menu
+ai-sub run claude --pick        # pick an account for this launch
 claude login                   # sign in to the selected Claude profile
 claude auth status             # check that same profile's login
 ai-sub auto on claude           # enable automatic handoffs
@@ -252,6 +254,10 @@ continues in the same worktree with task notes, not full native chat history.
 Native resume/fork and other unsupported managed options produce a visible
 error rather than silently disabling supervision.
 
+The terminal menus show the current default and registered email for each account.
+Press Enter to cancel. Both menus also work with `codex`. Inside a managed Claude
+session, use `/account` to request a handoff for the current task.
+
 Interactive `claude login` (an ai-sub alias for `claude auth login`) and
 `claude auth login` run the official subscription login for the selected profile,
 even when it is logged out or automatic handoffs are enabled. Login pre-fills
@@ -261,8 +267,9 @@ profile; use [Add another account](#add-another-account) for a different email.
 use that same profile. `ai-sub login claude NAME` signs into a named profile
 directly, without changing the selection.
 
-Headless calls (`claude -p`, `codex exec`, redirected input/output) and other native
-administration commands pass through with their existing environment. Foreman
+With terminal input, `claude auth status` still checks the selected profile
+when its output is piped. Headless calls (`claude -p`, `codex exec`, redirected
+input) and other native administration commands pass through with their existing environment. Foreman
 workers and native editor extensions are not intercepted. Those calls use
 their own native account configuration, not the ai-sub selected profile.
 `command claude` or `command codex` explicitly bypasses these shell functions.

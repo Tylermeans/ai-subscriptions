@@ -744,6 +744,34 @@ def chosen_profiles(store, provider=None, name=None):
     return [p for p in store.config()["profiles"].values() if not provider or p["provider"] == provider]
 
 
+def pick_profile(store, provider):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise UserError("The account picker needs a terminal. Specify the account name directly.")
+    config = store.config()
+    profiles = [p for p in config["profiles"].values() if p["provider"] == provider]
+    if not profiles:
+        return store.profile(provider)
+    current = config["defaults"].get(provider)
+    print(f"Choose a {provider} account:")
+    for index, profile in enumerate(profiles, 1):
+        name = profile["name"]
+        email = profile.get("email") or profile.get("verified_email")
+        account = f"  {clean_text(email)}" if email else ""
+        selected = " (current default)" if name == current else ""
+        print(f"  {index}. {name}{account}{selected}")
+    try:
+        choice = input("Account number (Enter to cancel): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if not choice:
+        return None
+    for index, profile in enumerate(profiles, 1):
+        if choice == str(index):
+            return profile
+    raise UserError(f"Choose an account number from 1 to {len(profiles)}.")
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -760,12 +788,13 @@ def parser():
     for action in ("use", "login", "verify", "inbox", "usage-page", "reauth-info"):
         s = sub.add_parser(action)
         s.add_argument("provider", choices=PROVIDERS)
-        s.add_argument("name", nargs="?")
+        s.add_argument("name", nargs="?",
+                       help="Omit in a terminal to pick an account" if action == "use" else None)
     s = sub.add_parser("extension", help="Track which account each Chrome extension is signed into")
     s.add_argument("mode", choices=("status", "open", "done"))
     s.add_argument("provider", choices=PROVIDERS, nargs="?")
     s.add_argument("name", nargs="?")
-    s = sub.add_parser("run")
+    s = sub.add_parser("run", usage="ai-sub run PROVIDER [NAME | --pick] [-- CLI_ARGUMENTS]")
     s.add_argument("provider", choices=PROVIDERS)
     s.add_argument("args", nargs=argparse.REMAINDER)
     s = sub.add_parser("native", help="Internal dispatcher for optional native.zsh shell integration")
@@ -848,10 +877,15 @@ def main(argv=None):
             default = " *" if config["defaults"].get(profile["provider"]) == profile["name"] else ""
             print(f'{key}{default}  {clean_text(profile.get("email") or profile.get("verified_email") or "email not set")}')
     elif action == "use":
-        profile = store.profile(args.provider, args.name)
+        if args.name is None and sys.stdin.isatty() and sys.stdout.isatty():
+            profile = pick_profile(store, args.provider)
+            if profile is None:
+                return
+        else:
+            profile = store.profile(args.provider, args.name)
         with store.edit() as config:
             config["defaults"][args.provider] = profile["name"]
-        print(f'Next ai-sub run {args.provider} uses {profile["name"]}. Running sessions keep their account.')
+        print(f'Selected {profile_key(profile)} for new sessions. Start with ai-sub run {args.provider}.')
         for row in extension_state(store, args.provider):
             if row["needs_switch"]:
                 print(f'{row["extension"]} (Chrome profile {row["chrome_profile"]}) is not recorded as '
@@ -905,8 +939,14 @@ def main(argv=None):
                               "pending_login": pending}, indent=2))
     elif action == "run":
         extra = args.args
-        name = extra.pop(0) if extra and not extra[0].startswith("-") else None
-        profile = store.profile(args.provider, name)
+        if extra[:1] == ["--pick"]:
+            profile = pick_profile(store, args.provider)
+            if profile is None:
+                return
+            extra = extra[1:]
+        else:
+            name = extra.pop(0) if extra and not extra[0].startswith("-") else None
+            profile = store.profile(args.provider, name)
         extra = extra[1:] if extra[:1] == ["--"] else extra
         from handoff import policy, supervise
         if policy(store, args.provider)["enabled"]:

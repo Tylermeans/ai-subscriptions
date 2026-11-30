@@ -134,6 +134,7 @@ def request_switch(store, target_key=None, cancel=False):
     state = run.read()
     if state.get("attempt") != attempt or not state.get("active"):
         raise app.UserError("This session is no longer the active managed run.")
+    check_switch_source(state)
     if not target_key or "/" not in target_key:
         raise app.UserError("Name the account as PROVIDER/NAME, for example claude/work.")
     provider, name = target_key.split("/", 1)
@@ -157,16 +158,20 @@ def request_switch(store, target_key=None, cancel=False):
     with run.edit() as data:
         if data.get("attempt") != attempt or not data.get("active") or data["status"] == "switching":
             raise app.UserError("An account handoff is already in progress.")
-        if data.get("fault"):
-            raise app.UserError(f'Switching is suspended in this session: {data["fault"]}')
-        if not data.get("session_id"):
-            raise app.UserError("Lifecycle hooks are not active in this session; restart it through ai-sub.")
+        check_switch_source(data)
         data["pending"] = {"target": key, "fingerprint": fingerprint(target),
                            "requested": time.time(), "manual": True}
         data.update(status="switch requested", stop_requests=0, ready_until=0, checkpoint=None,
                     skip_prompt=prompt)
     return {"message": f"Taking a handoff note, then continuing on {key}.",
             "target": key, "prompt": prompt}
+
+
+def check_switch_source(state):
+    if state.get("fault"):
+        raise app.UserError(f'Switching is suspended in this session: {state["fault"]}')
+    if not state.get("session_id"):
+        raise app.UserError("Lifecycle hooks are not active in this session; restart it through ai-sub.")
 
 
 class Run:
