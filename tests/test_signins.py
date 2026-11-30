@@ -90,18 +90,77 @@ class SignInTests(unittest.TestCase):
         run = self.run_for(["not", "a", "dict"], None)
         alpha, beta = signins.collect(self.store, run)
         self.assertIn("error", alpha)
-        self.assertEqual(beta["loggedIn"], False)  # empty output → {} → signed out, no error
+        self.assertIn("error", beta)  # empty output is unreadable, never "signed out"
+        run = self.run_for({"email": "a@example.com"}, {"loggedIn": False})
+        alpha, beta = signins.collect(self.store, run)
+        self.assertIn("error", alpha)  # no loggedIn field
+        self.assertNotIn("error", beta)
+        self.assertIn("status unreadable", signins.describe([alpha]))
+        self.assertNotIn("SIGNED OUT", signins.describe([alpha]))
+
+    def test_nonzero_exit_is_unreadable(self):
+        def run(command, env=None, **_):
+            return status(json.dumps({"loggedIn": False}), 1)
+        self.assertIn("error", signins.read_status(self.store, self.a, run))
+
+    def test_redirects_are_refused_so_the_token_never_follows(self):
+        import http.server, threading as th
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hits.append((self.path, self.headers.get("Authorization")))
+                self.send_response(302)
+                self.send_header("Location", "/elsewhere")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        th.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        code = signins.post(f"http://127.0.0.1:{server.server_port}", "SECRET", {})
+        self.assertEqual(code, 302)
+        self.assertEqual([h[0] for h in hits], ["/api/agent/sign-ins"])  # never followed
+
+    def test_post_has_an_overall_deadline(self):
+        def stuck(request, timeout):
+            time.sleep(5)
+        with patch.object(signins, "POST_TIMEOUT", -9.8):  # deadline = 0.2 s
+            with self.assertRaises(TimeoutError):
+                signins.post("https://example.com", "SECRET", {}, opener=stuck)
+
+    def test_disable_during_a_report_is_not_undone(self):
+        signins.setup(self.store, url="https://example.com")
+
+        def opener(request, timeout):
+            signins.setup(self.store, disable=True)  # Tyler disables while the POST is in flight
+            return FakeResponse(200)
+
+        signins.report(self.store, run=self.run_for({"loggedIn": True}, {"loggedIn": True}), opener=opener)
+        self.assertNotIn("url", signins.settings(self.store))
+
+    def test_failed_attempts_are_throttled_too(self):
+        signins.setup(self.store, url="https://example.com")
+        signins.report(self.store, run=FakeRun({}, token=None))
+        self.assertIn("last_attempt", signins.settings(self.store))
+        self.assertIsNone(signins.report_if_due(self.store, now=time.time() + 60, run=FakeRun({}, token=None)))
 
     # display across clock changes -----------------------------------------
     def _describe_at(self, tz, expires, now):
-        with patch.dict(os.environ, {"TZ": tz}):
-            time.tzset()
-            try:
-                return signins.describe([{"provider": "claude", "profile": "alpha", "account": "a@example.com",
-                                          "loggedIn": True, "expiresAt": expires, "fixCommand": "ai-sub login claude alpha"}], now)
-            finally:
+        original = os.environ.get("TZ")
+        os.environ["TZ"] = tz
+        time.tzset()
+        try:
+            return signins.describe([{"provider": "claude", "profile": "alpha", "account": "a@example.com",
+                                      "loggedIn": True, "expiresAt": expires, "fixCommand": "ai-sub login claude alpha"}], now)
+        finally:
+            if original is None:
                 os.environ.pop("TZ", None)
-                time.tzset()
+            else:
+                os.environ["TZ"] = original
+            time.tzset()
 
     def test_describe_fall_back_second_one_thirty_is_est_under_both_zones(self):
         # 2026-11-01 06:30Z is the second 01:30 (EST); 05:30Z was the first (EDT).

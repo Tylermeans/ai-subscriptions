@@ -11,11 +11,14 @@ printed, logged or written to state.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -46,7 +49,21 @@ def save_settings(store, value):
     write_json(settings_path(store), value)
 
 
+@contextlib.contextmanager
+def _locked(store):
+    """Serializes every writer of signins.json (setup and the sampler's outcome record)."""
+    fd = os.open(store.home / "signins.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
 def setup(store, url=None, keychain_service=None, disable=False, ignore=(), unignore=()):
+    with _locked(store):
+        return _setup(store, url, keychain_service, disable, ignore, unignore)
+
+
+def _setup(store, url, keychain_service, disable, ignore, unignore):
     current = settings(store)
     ignored = set(current.get("ignore", []))
     for name in ignore:
@@ -106,10 +123,10 @@ def read_status(store, profile, run=subprocess.run):
     except (subprocess.TimeoutExpired, OSError, ValueError, UserError) as error:
         entry["error"] = type(error).__name__
         return entry
-    if not isinstance(data, dict):
+    if result.returncode != 0 or not isinstance(data, dict) or not isinstance(data.get("loggedIn"), bool):
         entry["error"] = "unexpected output"
         return entry
-    entry["loggedIn"] = data.get("loggedIn") is True
+    entry["loggedIn"] = data["loggedIn"]
     email = data.get("email")
     entry["account"] = email if isinstance(email, str) and 0 < len(email) <= 200 else None
     expires = parse_instant(data.get("loginExpiresAt"))
@@ -136,7 +153,9 @@ def describe(entries, now=None):
     lines = []
     for e in entries:
         who = e["account"] or "unknown account"
-        if not e["loggedIn"]:
+        if "error" in e:
+            state = f'status unreadable ({e["error"]}); not reported'
+        elif not e["loggedIn"]:
             state = "SIGNED OUT"
         elif e["expiresAt"]:
             ends = parse_instant(e["expiresAt"])
@@ -145,6 +164,8 @@ def describe(entries, now=None):
         else:
             state = "signed in, no end date reported (long-lived token or older CLI)"
         lines.append(f'claude/{e["profile"]:<12} {who:<34} {state}')
+        if "error" in e:
+            continue
         if not e["loggedIn"] or (e["expiresAt"] and (parse_instant(e["expiresAt"]) - now).total_seconds() < 72 * 3600):
             lines.append(f'  fix: {e["fixCommand"]}')
     return "\n".join(lines) or "No Claude profiles saved. Run: ai-sub add claude NAME --email ADDRESS"
@@ -165,30 +186,83 @@ def token(cfg, run=subprocess.run):
     return None
 
 
-def post(url, secret, body, opener=urllib.request.urlopen):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would carry the bearer token to wherever it points."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _open(request, timeout):
+    return _OPENER.open(request, timeout=timeout)
+
+
+def _with_deadline(fn, seconds):
+    """Run fn in a daemon thread; give up after `seconds` so a stuck DNS lookup cannot hold the sampler lock."""
+    box = {}
+
+    def target():
+        try:
+            box["value"] = fn()
+        except BaseException as error:  # re-raised in the caller
+            box["error"] = error
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise TimeoutError("report took too long")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def post(url, secret, body, opener=_open):
     request = urllib.request.Request(url + ENDPOINT_PATH, data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {secret}",
                                               "User-Agent": "ai-sub-signins"})
-    try:
-        with opener(request, timeout=POST_TIMEOUT) as response:
-            return response.status
-    except urllib.error.HTTPError as error:
-        return error.code
+    def send():
+        try:
+            with opener(request, timeout=POST_TIMEOUT) as response:
+                return response.status
+        except urllib.error.HTTPError as error:
+            return error.code
+
+    return _with_deadline(send, POST_TIMEOUT + 10)
 
 
-def report(store, run=subprocess.run, opener=urllib.request.urlopen, entries=None):
+def _record(store, outcome):
+    """Save the outcome onto the settings as they are now, so a concurrent setup/--disable is never undone."""
+    now = time.time()
+    with _locked(store):
+        cfg = settings(store)
+        if not cfg.get("url"):
+            return
+        cfg["last_attempt"] = now
+        if outcome == "reported":
+            cfg["last_reported"] = now
+        cfg["last_outcome"] = outcome
+        save_settings(store, cfg)
+
+
+def report(store, run=subprocess.run, opener=_open, entries=None):
     """Post this Mac's sign-ins. Returns a one-line outcome (never the token)."""
     cfg = settings(store)
     if not cfg.get("url"):
         return "not configured (run: ai-sub signins setup --url https://SERVER)"
     secret = token(cfg, run)
     if not secret:
+        _record(store, "no machine token")
         return f'no machine token (Keychain item {cfg.get("keychain_service", DEFAULT_KEYCHAIN_SERVICE)} or MWC_AGENT_TOKEN)'
     entries = collect(store, run) if entries is None else entries
     ignored = set(cfg.get("ignore", []))
     # A profile whose status could not be read is left out, never reported as signed out.
     usable = [e for e in entries if "error" not in e and e["profile"] not in ignored]
     if not usable and any("error" in e for e in entries):
+        _record(store, "skipped")
         return "skipped (could not read any sign-in status)"
     body = {"checkedAt": iso(dt.datetime.now(dt.timezone.utc)),
             "signIns": [{k: e[k] for k in ("provider", "profile", "account", "loggedIn", "expiresAt", "fixCommand")}
@@ -199,11 +273,7 @@ def report(store, run=subprocess.run, opener=urllib.request.urlopen, entries=Non
         outcome = f"unreachable ({type(error).__name__})"
     else:
         outcome = "reported" if status == 200 else f"server answered {status}"
-    cfg["last_attempt"] = time.time()
-    if outcome == "reported":
-        cfg["last_reported"] = cfg["last_attempt"]
-    cfg["last_outcome"] = outcome
-    save_settings(store, cfg)
+    _record(store, outcome)
     return outcome
 
 
