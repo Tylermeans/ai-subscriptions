@@ -47,6 +47,13 @@ class UserError(Exception):
     pass
 
 
+class LoginNeeded(UserError):
+    """The profile is signed out or signed into another account; a login repairs it."""
+    def __init__(self, message, profile):
+        super().__init__(message)
+        self.profile = profile
+
+
 def private_dir(path):
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -307,7 +314,7 @@ def identity(store, profile, rpc=None):
                 return identity(store, profile, connection)
         account = rpc.request("account/read", {"refreshToken": False}).get("account") or {}
         if account.get("type") != "chatgpt":
-            raise UserError(f'This profile needs a ChatGPT subscription login. Run: {login_command}')
+            raise LoginNeeded(f'This profile needs a ChatGPT subscription login. Run: {login_command}', profile)
         result = {"email": account.get("email"), "plan": account.get("planType")}
     else:
         proc = subprocess.run([binary("claude"), "auth", "status", "--json"],
@@ -315,11 +322,11 @@ def identity(store, profile, rpc=None):
         try:
             account = json.loads(proc.stdout)
         except ValueError:
-            raise UserError(f'Claude auth status is unavailable. Run: {login_command}') from None
+            raise LoginNeeded(f'Claude auth status is unavailable. Run: {login_command}', profile) from None
         if (proc.returncode or not account.get("loggedIn") or account.get("authMethod") != "claude.ai"
                 or not account.get("subscriptionType")
                 or account.get("apiProvider", "firstParty") != "firstParty"):
-            raise UserError(f'This profile needs a Claude subscription login. Run: {login_command}')
+            raise LoginNeeded(f'This profile needs a Claude subscription login. Run: {login_command}', profile)
         result = {"email": account.get("email"), "plan": account.get("subscriptionType")}
         if not result["email"]:
             # Some releases expose email only in the human-readable status.
@@ -332,7 +339,7 @@ def identity(store, profile, rpc=None):
     if expected and not result["email"]:
         raise UserError("The CLI did not report its account email, so the selected identity could not be verified.")
     if expected and (result["email"] or "").casefold() != expected.casefold():
-        raise UserError("The signed-in email does not match this profile. Reauthenticate the correct account.")
+        raise LoginNeeded("The signed-in email does not match this profile. Reauthenticate the correct account.", profile)
     with store.edit() as config:
         p = config["profiles"][profile_key(profile)]
         p["verified_email"] = result["email"]
@@ -785,6 +792,13 @@ def parser():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in PROVIDERS:
+        # `ai-sub claude ...` is the same as typing `claude ...` with shell
+        # integration; `ai-sub claude login [NAME]` signs a profile in.
+        if argv[1:2] == ["login"] and not any(arg.startswith("-") for arg in argv[2:]):
+            argv = ["login", argv[0], *argv[2:]]
+        else:
+            argv = ["native", argv[0], "--", *argv[1:]]
     args = parser().parse_args(argv)
     if args.command in ("run", "native"):
         # argparse removes a leading -- from REMAINDER. Preserve it so a quoted

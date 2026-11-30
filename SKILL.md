@@ -34,6 +34,10 @@ without requiring an existing login or entering handoff supervision. The profile
 email is pre-filled and verified afterward; add a separate profile for another
 email. Interactive `claude auth status` and `claude auth logout` use that same
 selected profile. Use `ai-sub login claude NAME` to sign into a specific profile.
+`ai-sub claude ...` / `ai-sub codex ...` behave like the plain commands, and
+`ai-sub claude login [NAME]` equals `ai-sub login claude [NAME]`. An interactive
+start whose profile is signed out or signed into another account starts that
+profile's sign-in, verifies the email, then continues; a failed sign-in stops.
 Headless workers, other native administration and editor extensions retain their own
 launch configuration. `command claude` / `command codex` bypass these functions.
 

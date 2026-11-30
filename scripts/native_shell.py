@@ -68,7 +68,16 @@ def launch(provider, extra):
         os.execvpe(command[0], command, dict(os.environ))
         return 0
     try:
-        return app.main(["run", provider, "--", *extra])
+        try:
+            return app.main(["run", provider, "--", *extra])
+        except app.LoginNeeded as exc:
+            if not interactive:
+                raise
+            # Signed out, or signed into another account: sign in now and
+            # continue, instead of sending the person off to another command.
+            print(f"ai-sub: {exc}", file=sys.stderr, flush=True)
+            app.login(app.Store(), exc.profile)
+            return app.main(["run", provider, "--", *extra])
     except app.UserError as exc:
         raise app.UserError(f"{exc}\nShell integration is active. For an unmanaged native invocation, "
                             f"use command {provider} ... (no ai-sub account routing or handoffs).") from None

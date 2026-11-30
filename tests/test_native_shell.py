@@ -35,6 +35,57 @@ class NativeShellTests(unittest.TestCase):
             self.assertEqual(supervise.call_args.args[1], profile)
             self.assertEqual(supervise.call_args.args[2], ["Fix the current bug", "--permission-mode", "auto"])
 
+    def test_interactive_start_signs_in_a_profile_that_needs_it_then_continues(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = app.Store(Path(directory) / "private")
+            profile = store.add("claude", "work", email="work@example.com")
+            failures = [app.LoginNeeded("The signed-in email does not match this profile.", profile)]
+
+            def run(argv):
+                if failures:
+                    raise failures.pop()
+                return 7
+
+            with patch.dict(os.environ, {"AI_SUB_HOME": str(store.home)}), \
+                 patch.object(sys.stdin, "isatty", return_value=True), \
+                 patch.object(sys.stdout, "isatty", return_value=True), \
+                 patch.object(app, "main", side_effect=run) as main, \
+                 patch.object(app, "login") as login, \
+                 contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(native.launch("claude", ["Fix it"]), 7)
+            self.assertEqual(login.call_args.args[1], profile)
+            self.assertEqual(main.call_count, 2)
+
+    def test_failed_sign_in_on_start_stops_instead_of_looping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = app.Store(Path(directory) / "private")
+            profile = store.add("claude", "work", email="work@example.com")
+            error = app.LoginNeeded("This profile needs a Claude subscription login.", profile)
+            with patch.dict(os.environ, {"AI_SUB_HOME": str(store.home)}), \
+                 patch.object(sys.stdin, "isatty", return_value=True), \
+                 patch.object(sys.stdout, "isatty", return_value=True), \
+                 patch.object(app, "main", side_effect=error) as main, \
+                 patch.object(app, "login", side_effect=error) as login, \
+                 contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(app.UserError):
+                    native.launch("claude", [])
+            self.assertEqual((main.call_count, login.call_count), (1, 1))
+
+    def test_provider_name_as_command_starts_that_cli_or_signs_a_profile_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = app.Store(Path(directory) / "private")
+            store.add("claude", "work", email="work@example.com")
+            with patch.dict(os.environ, {"AI_SUB_HOME": str(store.home)}), \
+                 patch.object(native, "launch", return_value=5) as launch:
+                self.assertEqual(app.main(["claude", "Fix it", "--permission-mode", "auto"]), 5)
+                self.assertEqual(launch.call_args.args, ("claude", ["Fix it", "--permission-mode", "auto"]))
+                app.main(["claude", "login", "--sso"])
+                self.assertEqual(launch.call_args.args, ("claude", ["login", "--sso"]))
+            with patch.dict(os.environ, {"AI_SUB_HOME": str(store.home)}), \
+                 patch.object(app, "login") as login:
+                app.main(["claude", "login", "work"])
+            self.assertEqual(login.call_args.args[1]["name"], "work")
+
     def test_headless_and_admin_commands_keep_native_environment_and_never_open_store(self):
         cases = [("claude", ["-p", "Foreman worker prompt"]),
                  ("claude", ["--print", "--output-format", "stream-json", "task"]),

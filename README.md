@@ -84,6 +84,7 @@ ai-sub. You do not need to type `ai-sub run` or source a file in each new termin
 Already-open shells need the one-time `source ./native.zsh` above, or you can
 close them and open new terminals. Keep the checkout in the same location.
 
+| Start Claude or Codex | `claude`, or `ai-sub claude` (same thing). If the account is signed out or on the wrong email, sign-in starts first |
 For zsh, the installer adds a marked block to `~/.zshrc` (respecting `ZDOTDIR`).
 For bash, it uses `~/.bashrc` and the active login profile. Existing content and
 symlinks are preserved; changed files get a private `.ai-sub-backup-*` backup.
