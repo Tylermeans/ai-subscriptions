@@ -507,11 +507,41 @@ Run these in another terminal while your agent works:
 | `ai-sub history --days 7` | Recorded usage observations over seven days |
 | `ai-sub recommend codex --refresh` | Rank eligible accounts without switching |
 | `ai-sub usage-page claude work` | Open that provider's official usage page |
+| `ai-sub signins` | Claude sign-in end dates, and the fix when one is close |
 
 Reset times come from the provider; “weekly” does not mean a calendar week.
 History starts when observations are collected and retains up to 90 days. It
 is not an invoice or a reconstruction of earlier usage. Account percentages
 should not be added together as a shared usage total.
+
+## Sign-in end dates and alerts
+
+A Claude subscription sign-in (`claude auth login`) has a hard end date that renewing does not move.
+When it passes, every session and agent on that profile stops.
+
+```sh
+ai-sub signins                 # each Claude profile: account, end date in ET, and the fix when it is close
+ai-sub signins --json          # the same as JSON
+```
+
+To get warned before that happens, point ai-sub at a monitoring server that accepts
+`POST /api/agent/sign-ins` (a Foreman control plane does) and keep that machine's token in the
+login Keychain:
+
+```sh
+ai-sub signins setup --url https://YOUR-SERVER     # token read from Keychain item mwc-agent-token
+ai-sub signins setup --keychain-service NAME       # a different Keychain item
+ai-sub signins setup --ignore current              # never report a profile you don't use
+ai-sub signins report                              # send now and print the outcome
+ai-sub signins setup --disable                     # stop reporting
+```
+
+The launchd sampler then reports at most once an hour (a failed attempt is retried after 15
+minutes), and a successful `ai-sub login claude NAME` reports right away so the alert clears.
+A report holds only provider, profile name, signed-in email, signed-in state, end date and the fix
+command. The token is never printed, logged or saved in `.state/`. A profile whose status cannot be
+read is left out rather than reported as signed out. Unattended jobs should use `claude setup-token`
+instead of a browser sign-in: that token lasts about a year.
 
 ## Login, email and local data
 
