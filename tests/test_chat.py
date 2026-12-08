@@ -320,79 +320,60 @@ raise SystemExit(ai_sub.main([]))
         begin.assert_not_called()
         self.assertTrue(self.console.blocked)
 
-    def test_reopen_after_crash_unblocks_once_the_recorded_worker_group_is_gone(self):
+    def test_crashed_worker_stays_blocked_until_the_person_unblocks(self):
         gone = subprocess.Popen(["true"], start_new_session=True)
         gone.wait()
-        self.conversation.update(worker_pid=gone.pid, worker_stopped=False, worker_tasks_unresolved=False)
-        console = chat.Console(self.store, self.conversation, "claude/one", self.output.append)
-        self.addCleanup(console.close)
-        self.assertFalse(console.blocked)
-        self.assertIs(self.conversation.read()["worker_stopped"], True)
-
-    def test_live_recorded_worker_blocks_until_its_group_exits(self):
-        live = subprocess.Popen(["sleep", "30"], start_new_session=True)
-        self.addCleanup(lambda: live.poll() is None and (live.kill(), live.wait()))
-        self.conversation.update(worker_pid=live.pid, worker_stopped=False, worker_tasks_unresolved=False)
+        self.conversation.update(worker_pid=gone.pid, worker_stopped=False)
         console = chat.Console(self.store, self.conversation, "claude/one", self.output.append)
         self.addCleanup(console.close)
         self.assertTrue(console.blocked)
         with patch.object(chat, "source_is_active", return_value=False), \
                 patch.object(console, "run_worker") as run_worker:
-            with self.assertRaises(app.UserError):
+            with self.assertRaisesRegex(app.UserError, "type unblock"):
                 console.begin()
-            live.kill()
-            live.wait()
+            console.handle_input("unblock")
+            self.assertFalse(console.blocked)
+            self.assertIs(self.conversation.read()["worker_stopped"], True)
+            self.assertEqual(self.conversation.events()[-1]["kind"], "unblocked")
             console.begin()
             console.worker.join(5)
         run_worker.assert_called_once()
-        self.assertFalse(console.blocked)
-        # Unknown or missing worker records stay blocked rather than guessing.
-        for record in ({"worker_pid": None}, {"worker_pid": True}, {"worker_pid": 1}):
-            self.conversation.update(worker_stopped=False, **record)
-            self.assertFalse(chat.worker_gone(self.conversation))
+        console.worker = None
+        console.handle_input("unblock")
+        self.assertIn("Nothing is blocked", self.output[-1])
 
-    def test_failed_task_cleanup_stays_blocked_after_the_worker_group_exits(self):
-        gone = subprocess.Popen(["true"], start_new_session=True)
-        gone.wait()
-        # A record from before this flag existed is treated as unresolved.
-        self.conversation.update(worker_pid=gone.pid, worker_stopped=False)
-        self.assertFalse(chat.worker_gone(self.conversation))
-
-        class Leftover:
-            limited, close_reason, cleanup_unresolved = False, "Native tasks are still running.", True
-            def __init__(self, *args): pass
-            def interrupt(self): pass
-            def run(self, prompt): return "finished"
-            def close(self): return False
-        with patch.dict(chat.ADAPTERS, {"claude": Leftover}), \
-                patch.object(chat, "account_candidates", return_value=[self.store.profile("claude", "one")]), \
-                patch.object(app, "identity"):
-            self.console.run_worker()
-        data = self.conversation.read()
-        self.assertEqual((data["worker_stopped"], data["worker_tasks_unresolved"]), (False, True))
-        self.assertFalse(chat.worker_gone(self.conversation))
+    def test_unblock_refuses_while_the_recorded_worker_group_runs(self):
+        live = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(lambda: live.poll() is None and (live.kill(), live.wait()))
+        self.conversation.update(worker_pid=live.pid, worker_stopped=False)
         console = chat.Console(self.store, self.conversation, "claude/one", self.output.append)
         self.addCleanup(console.close)
+        with self.assertRaisesRegex(app.UserError, "still running"):
+            console.unblock()
         self.assertTrue(console.blocked)
-        with patch.object(chat, "source_is_active", return_value=False), self.assertRaises(app.UserError):
-            console.begin()
+        self.assertIs(self.conversation.read()["worker_stopped"], False)
+        live.kill()
+        live.wait()
+        console.unblock()
+        self.assertFalse(console.blocked)
 
-    def test_close_marks_unresolved_native_tasks(self):
-        adapter = providers.Transport(self.store, self.claude, self.conversation, lambda *_: None)
-        adapter.start([sys.executable, "-c", "print('{}', flush=True)"])
-        self.assertEqual(adapter.receive(time.monotonic() + 5), {})
-        self.assertIs(self.conversation.read()["worker_tasks_unresolved"], False)
-        adapter.tasks.add("task-1")
-        self.assertFalse(adapter.close())
-        self.assertTrue(adapter.cleanup_unresolved)
-        # A worker that never exits records its unresolved tasks too.
-        stuck = providers.Transport(self.store, self.claude, self.conversation, lambda *_: None)
-        stuck.process = Mock(poll=Mock(return_value=None), stdin=Mock(),
-                             wait=Mock(side_effect=subprocess.TimeoutExpired("claude", 5)))
-        stuck.tasks.add("task-2")
-        self.assertFalse(stuck.close())
-        self.assertTrue(stuck.cleanup_unresolved)
-        stuck.process.terminate.assert_called_once()
+    def test_codex_that_exited_before_terminal_cleanup_is_not_confirmed_stopped(self):
+        exited = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, start_new_session=True)
+        exited.wait()
+        adapter = providers.Codex(self.store, self.codex, self.conversation, lambda *_: None)
+        adapter.process, adapter.thread_id = exited, "thread-1"
+        with patch.object(adapter, "request") as request:
+            self.assertFalse(adapter.close())
+        request.assert_not_called()
+        self.assertIn("background terminals", adapter.close_reason)
+        # Before any thread exists nothing could have started, so exit is clean.
+        exited = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, start_new_session=True)
+        exited.wait()
+        adapter = providers.Codex(self.store, self.codex, self.conversation, lambda *_: None)
+        adapter.process = exited
+        self.assertTrue(adapter.close())
 
     def test_stop_during_limited_cleanup_does_not_start_another_account(self):
         self.console.worker = object()

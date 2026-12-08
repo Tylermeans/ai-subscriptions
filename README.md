@@ -13,7 +13,10 @@ conversation and starts only after the outgoing worker has stopped. Unknown
 capacity can be attempted once per request; it is not labelled available, and
 there are no paid standby probes. Native tool approvals appear in this console;
 type `y` or `n` to answer. Slashes are optional. Plain `exit` and Ctrl-D save and
-exit even while work is running. Ctrl-C stops work. Account choices are never
+exit even while work is running. Ctrl-C stops work. If a worker's shutdown
+can't be confirmed (a crash, or native tasks left running), the conversation
+waits: check nothing from it still runs, then type `unblock` (refused while its
+process group is alive). Account choices are never
 submitted as tasks; a sign-in failure on an explicitly selected account stays
 on that choice and explains how to sign in.
 

@@ -22,6 +22,7 @@ HELP = """Just type your task. Everything is saved automatically.
   new          Start a new conversation in this project
   recover      Save a conversation from an older native session
   stop         Stop the current task (Ctrl-C also works)
+  unblock      After a crash or unconfirmed stop: continue once nothing old still runs
   exit         Save and exit (Ctrl-D also works)
   save         Show where this conversation is saved
   help         Show these commands
@@ -35,6 +36,20 @@ def display(value):
     text = re.sub(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", "", text)
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+
+
+def worker_alive(conversation):
+    """The recorded worker's own process group still exists (or cannot be checked)."""
+    pid = conversation.read().get("worker_pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        os.killpg(pid, 0)  # The worker starts as a session leader: its pid is its group id.
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def source_is_active(conversation):
@@ -53,33 +68,6 @@ def source_is_active(conversation):
         return True
 
 
-def worker_gone(conversation):
-    """True once the recorded worker's own process group has exited.
-
-    The worker is started as a session leader, so its pid is its group id. A
-    crashed console or a restart leaves worker_stopped false; re-check the group
-    instead of blocking forever. A close that left native tasks or terminals
-    unresolved is never cleared this way: those can outlive the worker's group.
-    Anything unclear keeps the conversation blocked.
-    """
-    data = conversation.read()
-    if data.get("worker_stopped") is not False:
-        return True
-    if data.get("worker_tasks_unresolved") is not False:
-        return False
-    pid = data.get("worker_pid")
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-        return False
-    try:
-        os.killpg(pid, 0)
-    except ProcessLookupError:
-        conversation.update(worker_stopped=True)
-        return True
-    except OSError:
-        return False
-    return False
-
-
 class Console:
     def __init__(self, store, conversation, preferred=None, output=print):
         self.store, self.conversation, self.output = store, conversation, output
@@ -92,7 +80,7 @@ class Console:
         self.stopping = threading.Event()
         self.attempted = set()
         self.accounts = []
-        self.blocked = not worker_gone(conversation)
+        self.blocked = conversation.read().get("worker_stopped") is False
         self.menu = None
         self.choices = []
         self.approvals = {}
@@ -207,7 +195,7 @@ class Console:
         self.lease, self.conversation = lease, conversation
         self.preferred = conversation.read().get("preferred_account")
         self.explicit_account = self.preferred is not None
-        self.blocked = not worker_gone(conversation)
+        self.blocked = conversation.read().get("worker_stopped") is False
         self.attempted.clear()
         self.menu, self.choices, self.approvals = None, [], {}
         self.welcome(recent=False)
@@ -255,7 +243,7 @@ class Console:
         # neither `exit` nor a provider/account key may ever be sent as a model task.
         word, _, argument = text.partition(" ")
         aliases = {"exit", "quit", "stop", "cancel", "help", "save", "accounts", "account", "switch",
-                   "auto", "resume", "chats", "new", "recover", "back", "approve", "deny", "answer"}
+                   "auto", "resume", "chats", "new", "recover", "back", "approve", "deny", "answer", "unblock"}
         if text.startswith("/"):
             self.command(text)
             return
@@ -328,6 +316,8 @@ class Console:
             self.resume_requested = False
             self.stop()
             self.menu = None
+        elif name == "/unblock":
+            self.unblock()
         elif name == "/back":
             self.menu = None
             self.say("Back to your conversation.")
@@ -353,6 +343,26 @@ class Console:
         else:
             raise app.UserError("Unknown local command. Use /help.")
 
+    def unblock(self):
+        """A person, not a guess, clears a worker whose shutdown was never confirmed.
+
+        Native tasks and background terminals can outlive the worker's process
+        group, so nothing clears this automatically; a still-running group refuses.
+        """
+        if self.busy:
+            raise app.UserError("A task is running. Type stop first.")
+        if not self.blocked:
+            self.say("Nothing is blocked; type your task.")
+            return
+        if worker_alive(self.conversation):
+            pid = self.conversation.read().get("worker_pid")
+            raise app.UserError(f"The previous worker (process group {pid}) is still running. "
+                                "Stop it, then type unblock again. The conversation is saved.")
+        self.conversation.update(worker_stopped=True)
+        self.conversation.append("unblocked", {"by": "user", "worker_pid": self.conversation.read().get("worker_pid")})
+        self.blocked = False
+        self.say("Unblocked. Type your task; the next worker will check unfinished operations before retrying.")
+
     def stop(self):
         self.stopping.set()
         if self.adapter:
@@ -370,9 +380,9 @@ class Console:
         self.begin()
 
     def begin(self):
-        if self.blocked and not (self.worker is None and worker_gone(self.conversation)):
-            raise app.UserError("The previous worker has not been confirmed stopped; the saved conversation is intact.")
-        self.blocked = False
+        if self.blocked:
+            raise app.UserError("The previous worker has not been confirmed stopped; the saved conversation is intact. "
+                                "Check that nothing it started is still running, then type unblock.")
         if source_is_active(self.conversation):
             raise app.UserError("The original native session is still open. Exit it first; its transcript is already saved here.")
         self.stopping.clear()
@@ -425,20 +435,18 @@ class Console:
             self.conversation.append("error", message)
             self.events.put(("notice", message))
         finally:
-            unresolved = False
             if adapter:
                 try:
                     safe = adapter.close()
-                    unresolved = not safe and adapter.cleanup_unresolved
                 except (OSError, app.UserError):
-                    safe, unresolved = False, True
+                    safe = False
                 if not safe and adapter.close_reason:
                     self.conversation.append("error", adapter.close_reason)
                     self.events.put(("notice", adapter.close_reason))
             if outcome in ("interrupted", "limited"):
                 self.conversation.append("interrupted", {"reason": outcome,
                     "worker_stopped": safe, "instruction": "Inspect unfinished operations before retrying."})
-            self.conversation.update(status=outcome, worker_stopped=safe, worker_tasks_unresolved=unresolved)
+            self.conversation.update(status=outcome, worker_stopped=safe)
             self.events.put(("finished", {"outcome": outcome, "safe": safe}))
 
     def handle_event(self, kind, value):
@@ -478,7 +486,8 @@ class Console:
             self.approvals.clear()
             self.blocked = not value["safe"]
             if self.blocked:
-                self.say("Worker shutdown is unconfirmed; no replacement was started. Conversation saved.")
+                self.say("Worker shutdown is unconfirmed; no replacement was started. Conversation saved. "
+                         "Check that nothing it started is still running, then type unblock.")
             elif not self.exit_requested and (self.resume_requested or
                                               (value["outcome"] == "limited" and not self.stopping.is_set())):
                 # A limit retries on another account, unless the person typed stop meanwhile.

@@ -696,6 +696,7 @@ class HandoffTests(unittest.TestCase):
             ("--resume", "abc", "--chrome"): (["--chrome"], ["--resume", "abc"]),
             ("-r", "abc"): ([], ["-r", "abc"]),
             ("-rabc", "Fix bug"): (["Fix bug"], ["-rabc"]),
+            ("-r-incident",): ([], ["-r-incident"]),
             ("--resume=abc", "Fix bug"): (["Fix bug"], ["--resume=abc"]),
             ("Fix bug", "--resume"): (["Fix bug"], ["--resume"]),
             ("--chrome", "-c"): (["--chrome"], ["-c"]),
@@ -993,6 +994,17 @@ assert state['resume_launch'] == 'pending'
         self.assertIn("Resuming on claude/current", output.getvalue())
 
     def test_startup_route_that_goes_stale_opens_the_selected_account(self):
+        def expire(standby):
+            # The cached standby reading expires during the final identity check.
+            self.save(standby, 1, observed=time.time() - 301)
+        self.startup_route_falls_back(expire)
+
+    def test_startup_route_whose_final_identity_check_fails_opens_the_selected_account(self):
+        def fail(standby):
+            raise app.LoginNeeded("claude/midwest is signed out", standby)
+        self.startup_route_falls_back(fail)
+
+    def startup_route_falls_back(self, final_check):
         current = self.profile("current", "claude")
         standby = self.profile("midwest", "claude")
         self.save(current, 100)
@@ -1000,9 +1012,8 @@ assert state['resume_launch'] == 'pending'
         checks = []
         def identity(store, profile):
             checks.append(app.profile_key(profile))
-            if checks.count("claude/midwest") == 2:
-                # The cached standby reading expires during the final identity check.
-                self.save(standby, 1, observed=time.time() - 301)
+            if checks[-1] == "claude/midwest" and checks.count("claude/midwest") == 2:
+                final_check(standby)
         fake = self.cwd / "claude"
         fake.write_text("#!" + sys.executable + "\n" + '''
 import json, os, pathlib, sys

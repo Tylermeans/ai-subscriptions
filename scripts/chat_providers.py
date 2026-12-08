@@ -29,9 +29,6 @@ class Transport:
         self.tasks = set()
         self.outcome = None
         self.close_reason = None
-        # Set by close() when native tasks or terminals were left unresolved: a
-        # vanished worker process group is then no proof the work has stopped.
-        self.cleanup_unresolved = False
 
     def record(self, kind, content):
         self.conversation.append(kind, content, self.account)
@@ -45,7 +42,7 @@ class Transport:
         self.process = subprocess.Popen(command, cwd=self.conversation.read()["cwd"], env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1, start_new_session=True)
-        self.conversation.update(worker_pid=self.process.pid, worker_stopped=False, worker_tasks_unresolved=False)
+        self.conversation.update(worker_pid=self.process.pid, worker_stopped=False)
         def read():
             try:
                 for line in self.process.stdout:
@@ -117,7 +114,6 @@ class Transport:
                     self.process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     self.close_reason = "Native worker did not exit after a local stop request."
-                    self.cleanup_unresolved = bool(self.tasks)
                     return False
         # The native worker has exited. Close any helper processes in the new
         # process group we created for it (MCP servers can otherwise outlive it).
@@ -142,7 +138,6 @@ class Transport:
         for stream in (self.process.stdin, self.process.stdout):
             with contextlib.suppress(OSError, ValueError):
                 stream.close()
-        self.cleanup_unresolved = bool(self.tasks)
         return safe and not self.tasks
 
 
@@ -385,6 +380,11 @@ class Codex(Transport):
 
     def close(self):
         clean = True
+        if self.process and self.process.poll() is not None and self.thread_id:
+            # It exited before its background terminals could be listed; they run
+            # in their own sessions, so a gone process group proves nothing.
+            self.close_reason = "Codex exited before its background terminals could be checked."
+            clean = False
         if self.process and self.process.poll() is None and self.thread_id:
             for thread in {self.thread_id, *self.child_threads}:
                 try:
@@ -395,9 +395,7 @@ class Codex(Transport):
                 except app.UserError as exc:
                     self.close_reason = str(exc)
                     clean = False
-        stopped = super().close()
-        self.cleanup_unresolved = self.cleanup_unresolved or not clean
-        return stopped and clean
+        return super().close() and clean
 
 
 ADAPTERS = {"claude": Claude, "codex": Codex}

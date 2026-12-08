@@ -459,7 +459,7 @@ def initial_args(provider, extra):
             rest += extra[i:i + 2]
             i += 2
             continue
-        if arg.startswith("-r") and len(arg) > 2 and arg[2] not in "-=":
+        if arg.startswith("-r") and len(arg) > 2 and arg[2] != "=":
             # The native CLI also reads an attached short value: -r<ID>.
             if chosen:
                 raise app.UserError("Give one of --resume or --continue.")
@@ -830,9 +830,15 @@ def supervise(store, profile, extra):
     try:
         while True:
             profile = store.profile(profile["provider"], profile["name"])
-            app.identity(store, profile)
+            route_lost = False
+            try:
+                app.identity(store, profile)
+            except (app.UserError, OSError, subprocess.SubprocessError):
+                if not startup_source:
+                    raise
+                route_lost = True  # The optional startup target could not be verified.
             profile = store.profile(profile["provider"], profile["name"])
-            hooks_ok = preflight(store, profile, cwd)
+            hooks_ok = not route_lost and preflight(store, profile, cwd)
             if expected_target:
                 # Native login checks and outgoing shutdown take time. Recheck the
                 # target after them, before any replacement process can run.
@@ -844,7 +850,7 @@ def supervise(store, profile, extra):
                 if profile["provider"] == "claude" and not startup_source:
                     # Waiting for the checkpoint can outlast a standby reading; renew it if needed.
                     app.refresh(store, profile, standby=True)
-                if (fingerprint(profile) != expected_target
+                if (route_lost or fingerprint(profile) != expected_target
                         or not (manual_eligible(store, outgoing, profile) if handoff.get("manual") else
                                 rule["enabled"] and eligible(store, outgoing, profile, rule["threshold"]))):
                     if startup_source:
