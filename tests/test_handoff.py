@@ -137,12 +137,27 @@ class HandoffTests(unittest.TestCase):
         options, _ = h.managed_args("codex", [])
         with patch.object(app, "identity"), patch.object(app, "refresh"):
             self.save(self.two, 10, observed=time.time() - 301)
-            with self.assertRaisesRegex(app.UserError, "No CLI started"):
-                h.initial_profile(self.store, self.one, options)
+            self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.one)
             self.save(self.two, 10)
             with patch.object(app, "identity", side_effect=app.UserError("Cannot verify identity")):
                 with self.assertRaises(app.UserError):
                     h.initial_profile(self.store, self.one, options)
+
+    def test_threshold_without_standby_still_opens_claude_without_paid_probe(self):
+        current = self.profile("midwest", "claude")
+        standby = self.profile("refractors", "claude")
+        self.save(current, 93)
+        self.save(standby, 3, observed=time.time() - 301)
+        options, _ = h.managed_args("claude", [])
+        with patch.object(app, "identity") as identity, patch.object(app, "refresh") as refresh, \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            selected, launch, source = h.initial_profile(self.store, current, options)
+        self.assertEqual(selected, current)
+        self.assertIsNone(source)
+        self.assertEqual(launch["options"], options)
+        self.assertEqual(identity.call_count, 1)
+        refresh.assert_called_once_with(self.store, current)
+        self.assertIn("Starting claude/midwest", output.getvalue())
 
     def test_initial_routing_keeps_healthy_account_and_requires_cross_provider_opt_in(self):
         target = self.cross_fallback()
@@ -156,8 +171,7 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(launch["options"], ["--permission-mode", "manual"])
             with contextlib.redirect_stdout(io.StringIO()):
                 h.configure(self.store, "on", "codex", clear_fallback=True)
-            with self.assertRaisesRegex(app.UserError, "No CLI started"):
-                h.initial_profile(self.store, self.one, options)
+            self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.one)
 
     def test_stale_exhausted_source_routes_new_session_only_to_fresh_verified_standby(self):
         options, _ = h.managed_args("codex", [])
@@ -165,8 +179,7 @@ class HandoffTests(unittest.TestCase):
         with patch.object(app, "identity"), patch.object(app, "refresh"):
             self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.two)
             self.save(self.two, 10, observed=time.time() - 301)
-            with self.assertRaisesRegex(app.UserError, "last seen exhausted"):
-                h.initial_profile(self.store, self.one, options)
+            self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.one)
         self.request()
         self.assertIsNone(self.run.read()["pending"])
 
@@ -177,8 +190,7 @@ class HandoffTests(unittest.TestCase):
         with patch.object(app, "identity"), patch.object(app, "refresh"):
             self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.two)
             self.save(self.two, 10, observed=time.time() - 301)
-            with self.assertRaisesRegex(app.UserError, "last seen exhausted"):
-                h.initial_profile(self.store, self.one, options)
+            self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.one)
             self.store.save(self.one, [], "configuration", error="Account email changed")
             self.assertFalse(h.last_known_exhausted(self.store, self.one))
             self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.one)
@@ -365,31 +377,120 @@ class HandoffTests(unittest.TestCase):
             config["profiles"]["codex/two"]["generation"] = 2
         self.assertIsNone(h.claim_handoff(self.store, self.run))
 
-    def test_changed_directory_and_permissions_suspend_switch(self):
+    def test_changed_codex_permissions_suspend_switch(self):
         self.request()
-        self.event("PreToolUse", tool_use_id="t", cwd="/some-other-worktree")
-        self.assertIn("directory changed", self.run.read()["fault"])
-        self.assertFalse(self.event("Stop", last_assistant_message=self.checkpoint())[1])
-        with self.run.edit() as state:
-            state["fault"] = None
         self.event("Stop", permission_mode="plan", last_assistant_message=self.checkpoint())
         self.assertIn("permissions changed", self.run.read()["fault"])
 
-    def test_subdirectory_of_the_same_worktree_keeps_handoff_available(self):
-        plain = self.cwd / "notes"
-        plain.mkdir()
-        self.event("PreToolUse", tool_use_id="t", cwd=str(plain))
+    def test_work_in_other_directories_preserves_tracking_and_launch_directory(self):
+        self.request()
+        for folder in (self.cwd / "scripts", self.cwd / ".claude/worktrees/agent-one",
+                       self.cwd.parent / "another-repo"):
+            with self.subTest(folder=folder):
+                self.event("PreToolUse", tool_use_id="t")
+                self.event("SubagentStart", agent_id="worker", cwd=str(folder))
+                self.assertEqual(self.run.read()["agents"], ["worker"])
+                self.assertFalse(self.event("Stop", cwd=str(folder), last_assistant_message=self.checkpoint())[1])
+                self.event("PostToolUse", tool_use_id="t", cwd=str(folder))
+                self.assertEqual(self.run.read()["tools"], [])
+                self.assertFalse(self.event("Stop", last_assistant_message=self.checkpoint())[1])
+                self.event("SubagentStop", agent_id="worker", cwd=str(folder))
+                self.assertEqual(self.run.read()["agents"], [])
+                self.assertIsNone(self.run.read()["fault"])
+                self.assertTrue(self.event("Stop", cwd=str(folder), last_assistant_message=self.checkpoint())[1])
+        _, path = h.claim_handoff(self.store, self.run)
+        self.assertEqual(app.read_json(path)["cwd"], str(self.cwd))
+        self.assertEqual(self.run.read()["cwd"], str(self.cwd))
+
+    def test_directory_change_revokes_lease_and_records_failed_tool_completion(self):
+        self.ready()
+        self.event("PreToolUse", tool_use_id="t", cwd="/another-worktree")
+        self.assertEqual(self.run.read()["ready_until"], 0)
+        self.assertIsNone(h.claim_handoff(self.store, self.run))
+        self.event("PostToolUseFailure", tool_use_id="t", cwd="/another-worktree")
+        self.assertEqual(self.run.read()["tools"], [])
+        self.assertTrue(self.event("Stop", last_assistant_message=self.checkpoint())[1])
+
+    def test_other_session_or_attempt_cannot_clear_directory_fault_or_tracked_work(self):
+        with self.run.edit() as state:
+            state.update(fault=h.LEGACY_DIRECTORY_FAULT, tools=["t"], agents=["a"])
+        original = self.run.read()
+        self.event("PostToolUse", tool_use_id="t", session_id="another-session", cwd="/elsewhere")
+        h.hook_event(self.run, {"hook_event_name": "SubagentStop", "session_id": "main-session",
+                               "agent_id": "a", "cwd": "/elsewhere"}, "old-attempt")
+        self.assertEqual(self.run.read(), original)
+
+    def legacy_directory_fixture(self, provider="claude"):
+        if provider == "claude":
+            self.one, self.two = self.profile("one", "claude"), self.profile("two", "claude")
+            self.attempt = self.run.begin(self.one)
+            self.event("SessionStart", source="startup")
+            self.save(self.one, 91)
+            self.save(self.two, 10)
+        with self.run.edit() as state:
+            state.update(fault=h.LEGACY_DIRECTORY_FAULT, tools=["old-tool"], agents=["old-agent"],
+                         checkpoint={"summary": "stale checkpoint"}, ready_until=time.time() + 20)
+
+    def test_manual_switch_recovers_legacy_fault_without_a_restart_or_discarding_work(self):
+        self.legacy_directory_fixture()
+        with self.managed_env(), patch.object(app, "identity"), patch.object(app, "refresh"):
+            h.request_switch(self.store, "claude/two")
+        state = self.run.read()
+        self.assertIsNone(state["fault"])
+        self.assertIsNone(state["checkpoint"])
+        self.assertEqual(state["ready_until"], 0)
+        self.assertEqual(state["tools"], ["old-tool"])
+        self.assertEqual(state["agents"], ["old-agent"])
+        # A rate-limit failure cannot prove that orphaned lifecycle entries finished.
+        self.event("StopFailure", error="rate_limit", background_tasks=[], session_crons=[])
+        self.assertEqual(self.run.read()["tools"], ["old-tool"])
+        self.assertEqual(self.run.read()["agents"], ["old-agent"])
+        self.assertIsNone(h.claim_handoff(self.store, self.run))
+        for extra in ({}, {"background_tasks": [], "session_crons": [{}]},
+                      {"background_tasks": [{"id": "old-agent"}], "session_crons": []},
+                      {"agent_id": "old-agent", "background_tasks": [], "session_crons": []}):
+            with self.subTest(extra=extra):
+                self.assertFalse(self.event("Stop", last_assistant_message=self.checkpoint(), **extra)[1])
+                self.assertEqual(self.run.read()["tools"], ["old-tool"])
+                self.assertEqual(self.run.read()["agents"], ["old-agent"])
+        self.assertTrue(self.event("Stop", last_assistant_message=self.checkpoint(),
+                                   background_tasks=[], session_crons=[])[1])
+        self.assertEqual(self.run.read()["tools"], [])
+        self.assertEqual(self.run.read()["agents"], [])
+        self.assertEqual(app.profile_key(h.claim_handoff(self.store, self.run)[0]), "claude/two")
+
+    def test_legacy_recovery_keeps_new_tools_and_subagents_until_their_completion(self):
+        self.legacy_directory_fixture()
+        self.event("PreToolUse", tool_use_id="new-tool", cwd="/another-worktree")
+        self.event("SubagentStart", agent_id="new-agent", cwd="/another-worktree")
+        self.request()
+        self.assertFalse(self.event("Stop", last_assistant_message=self.checkpoint(),
+                                    background_tasks=[], session_crons=[])[1])
+        self.assertEqual(self.run.read()["tools"], ["new-tool"])
+        self.assertEqual(self.run.read()["agents"], ["new-agent"])
+        self.event("PostToolUse", tool_use_id="new-tool", cwd="/another-worktree")
+        self.event("SubagentStop", agent_id="new-agent", cwd="/another-worktree")
+        self.assertTrue(self.event("Stop", last_assistant_message=self.checkpoint(),
+                                   background_tasks=[], session_crons=[])[1])
+
+    def test_codex_legacy_recovery_requires_lifecycle_completion(self):
+        self.legacy_directory_fixture("codex")
+        self.event("UserPromptSubmit", prompt="Continue")
+        self.request()
+        self.assertFalse(self.event("Stop", last_assistant_message=self.checkpoint())[1])
+        self.event("PostToolUse", tool_use_id="old-tool", cwd="/another-worktree")
+        self.event("SubagentStop", agent_id="old-agent", cwd="/another-worktree")
+        self.assertTrue(self.event("Stop", last_assistant_message=self.checkpoint())[1])
+
+    def test_legacy_fault_recovers_on_next_hook_and_allows_automatic_request(self):
+        self.legacy_directory_fixture()
+        self.event("PostToolUse", tool_use_id="old-tool", cwd="/another-worktree")
+        self.event("SubagentStop", agent_id="old-agent", cwd="/another-worktree")
+        self.request()
         self.assertIsNone(self.run.read()["fault"])
-        subprocess.run(["git", "init", "-q", str(self.cwd)], check=True)
-        nested = self.cwd / "scripts" / "deep"
-        nested.mkdir(parents=True)
-        self.event("PostToolUse", tool_use_id="t", cwd=str(nested))
-        self.assertIsNone(self.run.read()["fault"])
-        other = self.cwd / "vendor" / "other"
-        other.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", str(other)], check=True)
-        self.event("PreToolUse", tool_use_id="u", cwd=str(other))
-        self.assertIn("directory changed", self.run.read()["fault"])
+        self.assertEqual(self.run.read()["pending"]["target"], "claude/two")
+        self.assertTrue(self.event("Stop", last_assistant_message=self.checkpoint(),
+                                   background_tasks=[], session_crons=[])[1])
 
     def claude_switch_fixture(self, standby_week):
         source, standby = self.profile("refractors", "claude"), self.profile("midwest", "claude")
@@ -478,7 +579,7 @@ class HandoffTests(unittest.TestCase):
                     h.request_switch(self.store, "codex/two")
                 self.save(self.two, 10)
                 with self.run.edit() as state:
-                    state["fault"] = "Session directory changed; automatic handoff suspended."
+                    state["fault"] = "Tool lifecycle identifier missing; handoff suspended."
                 with self.assertRaisesRegex(app.UserError, "suspended"):
                     h.request_switch(self.store, "codex/two")
                 with self.run.edit() as state:
@@ -687,6 +788,12 @@ class HandoffTests(unittest.TestCase):
         self.save(self.two, 10)
         self.exercise_supervisor()
 
+    def test_supervisor_allows_claude_worktree_tools_and_restarts_in_launch_directory(self):
+        self.one, self.two = self.profile("one", "claude"), self.profile("two", "claude")
+        self.save(self.one, 91)
+        self.save(self.two, 10)
+        self.exercise_supervisor(work_elsewhere=True)
+
     def test_supervisor_moves_codex_to_claude_with_native_options_and_preserved_edits(self):
         self.cross_fallback()
         self.exercise_supervisor(cross=True)
@@ -734,7 +841,7 @@ assert state.get('handoff_path') is None
         self.assertEqual(result, 0)
         self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/midwest")
 
-    def exercise_supervisor(self, cross=False, stale_on_exit=False, **checkpoint_options):
+    def exercise_supervisor(self, cross=False, stale_on_exit=False, work_elsewhere=False, **checkpoint_options):
         # This fixture exercises a limit reached during work, after startup routing.
         self.save(self.one, 10)
         fake = self.cwd / "fake-cli"
@@ -748,7 +855,7 @@ def record(text):
     with (root / "order.txt").open("a") as f: f.write(text + "\\n")
 def hook(event, **extra):
     data = {"hook_event_name": event, "session_id": os.environ["AI_SUB_PROFILE"],
-            "cwd": str(root), "source": "startup", "permission_mode": "default", **extra}
+            "cwd": str(pathlib.Path.cwd()), "source": "startup", "permission_mode": "default", **extra}
     return subprocess.run([sys.executable, HOOK], input=json.dumps(data), text=True,
                           capture_output=True, timeout=30)
 def shutdown(*args):
@@ -762,6 +869,15 @@ if os.environ["AI_SUB_PROFILE"].endswith("/one"):
     while not state().get("pending") and time.time() < deadline: time.sleep(.02)
     assert state().get("pending"), "No handoff request"
     hook("PreToolUse", tool_use_id="edit")
+    if WORK_ELSEWHERE:
+        worktree = root / ".claude" / "worktrees" / "agent-one"
+        worktree.mkdir(parents=True)
+        os.chdir(worktree)
+        hook("SubagentStart", agent_id="worker")
+        hook("PreToolUse", tool_use_id="worker-edit", agent_id="worker")
+        (worktree / "worktree-edit.txt").write_text("Keep this worktree edit")
+        hook("PostToolUse", tool_use_id="worker-edit", agent_id="worker")
+        hook("SubagentStop", agent_id="worker")
     (root / "unfinished.txt").write_text("Keep this edit")
     hook("PostToolUse", tool_use_id="edit")
     hook("Stop", last_assistant_message=CHECKPOINT, background_tasks=[], session_crons=[])
@@ -773,6 +889,8 @@ else:
     assert "outgoing exited" in (root / "order.txt").read_text()
     assert (root / "unfinished.txt").read_text() == "Keep this edit"
     assert str(root) == state()["cwd"]
+    if WORK_ELSEWHERE:
+        assert (root / ".claude/worktrees/agent-one/worktree-edit.txt").read_text() == "Keep this worktree edit"
     saved = json.loads(pathlib.Path(state()["handoff_path"]).read_text())
     assert saved["checkpoint"]["constraints"] == ["Do not deploy"]
     assert saved["user_prompts"] == ["Fix bug without deploying"]
@@ -797,6 +915,7 @@ else:
 '''.replace("HOOK", repr(str(app.ROOT / "scripts" / "session_hook.py")))
              .replace("CHECKPOINT", repr(self.checkpoint(**checkpoint_options)))
              .replace("CLAUDE_HOME", repr(str(self.store.profile("claude", "two")["home"]) if cross else ""))
+             .replace("WORK_ELSEWHERE", repr(work_elsewhere))
              .replace("SHOULD_CONTINUE", repr(not any(checkpoint_options.values()))))
         fake.chmod(0o700)
         for provider in app.PROVIDERS:

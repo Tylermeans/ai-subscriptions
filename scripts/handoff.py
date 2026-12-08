@@ -21,6 +21,7 @@ import ai_sub as app
 MAX_SWITCHES = 8
 LEASE_SECONDS = 20
 CLAUDE_MODES = {"manual", "default", "plan", "acceptEdits", "auto", "dontAsk"}
+LEGACY_DIRECTORY_FAULT = "Session directory changed; automatic handoff suspended."
 CHECKPOINT_REQUEST = '''AI-SUB HANDOFF REQUEST: Pause this task at a safe boundary for an account change.
 Finish or wait for all running commands, subagents, background jobs, and scheduled wakeups.
 Do not start new implementation work. Do not commit, stash, reset, or undo changes for this handoff.
@@ -32,7 +33,8 @@ End your response with a fenced block labelled ai-sub-handoff containing a JSON 
 "blockers":["unresolved questions or approvals"],"background_jobs":[],
 "notes":["facts, findings and answers from this conversation the next agent should know"],
 "task_complete":false,"waiting_for_user":false}
-Include enough context for a fresh agent in this exact worktree. Never include passwords, tokens,
+Include enough context for a fresh agent in this exact worktree, with absolute paths for work
+in other directories or worktrees. Never include passwords, tokens,
 email codes, or secrets. Report active jobs in background_jobs until they have finished; do not
 claim they are finished just to switch. Set task_complete or waiting_for_user accurately.
 No shell command or file write is required to submit the checkpoint; the Stop hook saves the block.'''
@@ -157,6 +159,7 @@ def request_switch(store, target_key=None, cancel=False):
     with run.edit() as data:
         if data.get("attempt") != attempt or not data.get("active") or data["status"] == "switching":
             raise app.UserError("An account handoff is already in progress.")
+        recover_directory_fault(data)
         if data.get("fault"):
             raise app.UserError(f'Switching is suspended in this session: {data["fault"]}')
         if not data.get("session_id"):
@@ -210,6 +213,7 @@ class Run:
                 checkpoint=None,
                 stop_requests=0, skip_prompt=prompt, hooks_seen=[], permission_mode=None,
                 initial_permission_mode=None,
+                directory_recovery=None,
                 launch_options=options if options is not None else managed_args(profile["provider"], [])[0],
                 launch_settings=settings or {}, monitor_error=None, fallback_error=None, recovery_note=None)
         return state["attempt"]
@@ -249,24 +253,11 @@ def checkpoint_from(text):
         return None
 
 
-def same_worktree(path, root):
-    """The run directory, or a subdirectory of it inside the same Git worktree (or none)."""
-    path, root = Path(path).resolve(), Path(root)
-    if path == root:
-        return True
-    if root not in path.parents:
-        return False
-    tops = []
-    for folder in (path, root):
-        try:
-            proc = subprocess.run(["git", "--no-optional-locks", "rev-parse", "--show-toplevel"],
-                                  cwd=folder, capture_output=True, text=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if proc.returncode and "not a git repository" not in proc.stderr:
-            return False
-        tops.append(None if proc.returncode else proc.stdout.strip())
-    return tops[0] == tops[1]
+def recover_directory_fault(state):
+    """Upgrade an open run without dropping work whose completion hooks were lost."""
+    if state.get("fault") == LEGACY_DIRECTORY_FAULT:
+        state.update(fault=None, ready_until=0, checkpoint=None,
+                     directory_recovery={"tools": list(state["tools"]), "agents": list(state["agents"])})
 
 
 def hook_event(run, payload, attempt):
@@ -287,9 +278,11 @@ def hook_event(run, payload, attempt):
             if event == "SessionStart" and payload.get("source") in ("clear", "resume"):
                 state["fault"] = "Native session changed; restart a managed run for this conversation."
             return {}, False
-        if not payload.get("cwd") or not same_worktree(payload["cwd"], state["cwd"]):
-            state["fault"] = "Session directory changed; automatic handoff suspended."
-            return {}, False
+        # Hook cwd is where this event ran, including shell cd and isolated
+        # subagents. It is not the managed session's identity. The attempt and
+        # session checks above bind events; cwd stays pinned to the launch directory.
+        # Never discard completion events just because work happened elsewhere.
+        recover_directory_fault(state)
         state["hooks_seen"] = sorted(set(state["hooks_seen"] + [event]))
         if payload.get("permission_mode"):
             mode = payload["permission_mode"]
@@ -370,10 +363,19 @@ def hook_event(run, payload, attempt):
                 state["recovery_note"] = ("Exit this CLI, then start ai-sub run with an available profile. "
                     "No task checkpoint was saved; existing repository edits remain in place.")
             # Never infer safety from a rate-limit error or user interruption.
-        elif event == "Stop" and state["pending"] and not state["fault"]:
+        elif event == "Stop" and not payload.get("agent_id") and state["pending"] and not state["fault"]:
             checkpoint = checkpoint_from(payload.get("last_assistant_message"))
             registry_clear = (state["provider"] != "claude" or
                               (payload.get("background_tasks") == [] and payload.get("session_crons") == []))
+            recovery = state.get("directory_recovery")
+            if recovery and state["provider"] == "claude" and registry_clear:
+                # The old directory gate skipped completion events. A main Stop
+                # with an available, empty native registry proves that those old
+                # foreground/background jobs have finished. Keep anything started
+                # after recovery; neither a rate-limit failure nor a prompt is proof.
+                state["tools"] = [t for t in state["tools"] if t not in recovery["tools"]]
+                state["agents"] = [a for a in state["agents"] if a not in recovery["agents"]]
+                state["directory_recovery"] = None
             if (checkpoint and not checkpoint["background_jobs"] and not state["tools"] and not state["agents"]
                     and registry_clear and not payload.get("background_tasks") and not payload.get("session_crons")):
                 state["checkpoint"] = checkpoint
@@ -488,7 +490,7 @@ def replacement_launch(state, target):
         "permissions": {"ask": ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch"]}}}
 
 
-def standby_profiles(store, current, rule, state):
+def standby_profiles(store, current, rule, state, refresh=True):
     """Shared eligibility for startup routing and cooperative mid-session moves."""
     candidates = []
     available = app.chosen_profiles(store, current["provider"])
@@ -506,7 +508,10 @@ def standby_profiles(store, current, rule, state):
         if candidate["provider"] == "claude" and full_until_reset(store, candidate, rule["threshold"]):
             continue  # Reading this standby costs a request and cannot qualify it before its reset.
         try:
-            app.refresh(store, candidate, standby=True)
+            if refresh:
+                app.refresh(store, candidate, standby=True)
+            elif not eligible(store, current, candidate, rule["threshold"]):
+                continue
             # Verify identity before treating a profile as spare subscription capacity.
             app.identity(store, candidate)
             candidate = store.profile(candidate["provider"], candidate["name"])
@@ -544,7 +549,7 @@ def last_known_exhausted(store, profile):
 
 
 def initial_profile(store, profile, options):
-    """Choose capacity before starting any agent; there is no task to checkpoint yet."""
+    """Prefer a verified standby, but quota monitoring must never lock the CLI shut."""
     app.identity(store, profile)
     profile = store.profile(profile["provider"], profile["name"])
     app.refresh(store, profile)
@@ -557,13 +562,16 @@ def initial_profile(store, profile, options):
     if not needs_switch(sample, rule["threshold"]) and not known_full:
         return profile, launch, None
     state = {"provider": profile["provider"], "launch_options": options, "launch_settings": {}}
-    candidates, error = standby_profiles(store, profile, rule, state)
+    # Opening a CLI must not wait on paid standby probes. Monitoring can refresh
+    # quota after startup; cached capacity is sufficient for an optional route.
+    candidates, error = standby_profiles(store, profile, rule, state, refresh=False)
     if not candidates:
-        reason = f" {error}" if error else ""
-        condition = ("was last seen exhausted" if known_full else "is at the handoff threshold")
-        raise app.UserError(f"{app.profile_key(profile)} {condition} and has no verified standby "
-                            f"with complete quota less than five minutes old. No CLI started.{reason} "
-                            "Use ai-sub status to inspect capacity or choose another profile explicitly.")
+        # A threshold is an early handoff preference, not a provider limit. Even
+        # at a reported limit the native UI must open for local login/logout,
+        # history and recovery. Do not guess that stale standby data is capacity.
+        note = " Its last usage report showed a limit; local account controls still work." if known_full else ""
+        print(f"ai-sub: Starting {app.profile_key(profile)}. No ready backup account.{note}", file=sys.stderr, flush=True)
+        return profile, launch, None
     target = candidates[0]
     return target, replacement_launch(state, target), profile
 
@@ -748,7 +756,7 @@ def supervise(store, profile, extra):
                 source_key = app.profile_key(startup_source) if startup_source else handoff["from_profile"]
                 outgoing = store.profile(*source_key.split("/", 1))
                 rule = policy(store, outgoing["provider"])
-                if profile["provider"] == "claude":
+                if profile["provider"] == "claude" and not startup_source:
                     # Waiting for the checkpoint can outlast a standby reading; renew it if needed.
                     app.refresh(store, profile, standby=True)
                 if (fingerprint(profile) != expected_target

@@ -730,6 +730,15 @@ COMMAND_HELP = {
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("chat", help="One local conversation across all subscription accounts; controls need no model")
+    s.add_argument("--resume", metavar="CONVERSATION_ID")
+    s.add_argument("--account", metavar="PROVIDER/NAME", help="Optional first account; automatic by default")
+    sub.add_parser("chats", help="List locally saved conversations")
+    s = sub.add_parser("resume", help="Choose saved work by number or project name")
+    s.add_argument("selection", nargs="?")
+    sub.add_parser("recover", help="Choose an older native session to save locally; no model needed")
+    s = sub.add_parser("save", help="Save an existing managed run locally without calling its exhausted model")
+    s.add_argument("run_id", metavar="RUN_ID")
     for action in ("add", "configure"):
         s = sub.add_parser(action, help=COMMAND_HELP[action])
         s.add_argument("provider", choices=PROVIDERS)
@@ -792,6 +801,8 @@ def parser():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        argv = ["chat"]
     if argv and argv[0] in PROVIDERS:
         # `ai-sub claude ...` is the same as typing `claude ...` with shell
         # integration; `ai-sub claude login [NAME]` signs a profile in.
@@ -811,7 +822,28 @@ def main(argv=None):
     os.umask(0o077)
     store = Store()
     action = args.command
-    if action == "add":
+    if action == "chat":
+        from chat import launch
+        if args.account:
+            if "/" not in args.account:
+                raise UserError("Use the account key from ai-sub list, such as claude/midwest.")
+            store.profile(*args.account.split("/", 1))
+        return launch(store, args.resume, args.account)
+    elif action in ("resume", "recover"):
+        from chat import launch
+        selection = getattr(args, "selection", None)
+        return launch(store, selection, mode=None if selection else action)
+    elif action == "chats":
+        from conversation import list_conversations
+        list_conversations(store)
+    elif action == "save":
+        from conversation import save_run
+        conversation = save_run(store, args.run_id)
+        print(f"Saved locally without a model call: {conversation.directory.name}")
+        print(f"Native transcript records recovered: {conversation.read()['imported_events']}")
+        print(f"Conversation log: {conversation.journal}")
+        print(f"After exiting the original session: ai-sub chat --resume {conversation.directory.name}")
+    elif action == "add":
         profile = store.add(args.provider, args.name, args.email, args.inbox, args.chrome_profile, args.current)
         print(f'Registered {profile_key(profile)}. Home: {profile["home"]}')
         print(f'Next: ai-sub verify {args.provider} {args.name}' if args.current else
