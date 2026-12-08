@@ -992,6 +992,39 @@ assert state['resume_launch'] == 'pending'
         self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/current")
         self.assertIn("Resuming on claude/current", output.getvalue())
 
+    def test_startup_route_that_goes_stale_opens_the_selected_account(self):
+        current = self.profile("current", "claude")
+        standby = self.profile("midwest", "claude")
+        self.save(current, 100)
+        self.save(standby, 1)
+        checks = []
+        def identity(store, profile):
+            checks.append(app.profile_key(profile))
+            if checks.count("claude/midwest") == 2:
+                # The cached standby reading expires during the final identity check.
+                self.save(standby, 1, observed=time.time() - 301)
+        fake = self.cwd / "claude"
+        fake.write_text("#!" + sys.executable + "\n" + '''
+import json, os, pathlib, sys
+state = json.loads((pathlib.Path(os.environ['AI_SUB_RUN_DIR']) / 'run.json').read_text())
+assert sys.argv[-1] == 'Finish the authorized work', sys.argv
+assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'auto', sys.argv
+assert 'startup_route' not in state
+(pathlib.Path.cwd() / 'started-profile.txt').write_text(os.environ['AI_SUB_PROFILE'])
+''')
+        fake.chmod(0o700)
+        with patch.object(app, "binary", return_value=str(fake)), patch.object(app, "identity", side_effect=identity), \
+                patch.object(app, "refresh"), patch.object(h, "monitor"), \
+                patch.object(h.Path, "cwd", return_value=self.cwd), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(h.termios, "tcgetattr", return_value=[]), patch.object(h.termios, "tcsetattr"), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            result = h.supervise(self.store, current, ["--permission-mode", "auto", "Finish the authorized work"])
+        self.assertEqual(result, 0)
+        self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/current")
+        self.assertIn("claude/midwest no longer qualifies; starting claude/current instead", output.getvalue())
+
     def exercise_supervisor(self, cross=False, stale_on_exit=False, work_elsewhere=False, resume=None,
                             **checkpoint_options):
         # This fixture exercises a limit reached during work, after startup routing.

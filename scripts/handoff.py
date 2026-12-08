@@ -808,6 +808,7 @@ def supervise(store, profile, extra):
     extra, resume_with = initial_args(profile["provider"], extra)
     # Claude restores a resumed conversation's permission mode unless one is passed.
     options, prompt = managed_args(profile["provider"], extra, default_mode=not resume_with)
+    requested_options = options
     profile, launch, startup_source = initial_profile(store, profile, options, route=not resume_with)
     options, settings = launch["options"], launch["settings"]
     cwd = Path.cwd().resolve()
@@ -846,6 +847,16 @@ def supervise(store, profile, extra):
                 if (fingerprint(profile) != expected_target
                         or not (manual_eligible(store, outgoing, profile) if handoff.get("manual") else
                                 rule["enabled"] and eligible(store, outgoing, profile, rule["threshold"]))):
+                    if startup_source:
+                        # The startup route was optional: no task has begun, so open the
+                        # selected account with its own options rather than nothing.
+                        print(f"ai-sub: {app.profile_key(profile)} no longer qualifies; starting "
+                              f"{app.profile_key(startup_source)} instead.", file=sys.stderr, flush=True)
+                        profile, options, settings = startup_source, requested_options, {}
+                        startup_source = expected_target = None
+                        with run.edit() as state:
+                            state.pop("startup_route", None)
+                        continue
                     raise app.UserError("Replacement no longer qualifies; no new CLI started. "
                                         + ("Checkpoint retained: " + state["handoff_path"]
                                            if state.get("handoff_path") else "Check ai-sub status and try again."))

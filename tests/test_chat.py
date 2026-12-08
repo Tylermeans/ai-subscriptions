@@ -385,6 +385,14 @@ raise SystemExit(ai_sub.main([]))
         adapter.tasks.add("task-1")
         self.assertFalse(adapter.close())
         self.assertTrue(adapter.cleanup_unresolved)
+        # A worker that never exits records its unresolved tasks too.
+        stuck = providers.Transport(self.store, self.claude, self.conversation, lambda *_: None)
+        stuck.process = Mock(poll=Mock(return_value=None), stdin=Mock(),
+                             wait=Mock(side_effect=subprocess.TimeoutExpired("claude", 5)))
+        stuck.tasks.add("task-2")
+        self.assertFalse(stuck.close())
+        self.assertTrue(stuck.cleanup_unresolved)
+        stuck.process.terminate.assert_called_once()
 
     def test_stop_during_limited_cleanup_does_not_start_another_account(self):
         self.console.worker = object()

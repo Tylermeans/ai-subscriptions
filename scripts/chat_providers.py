@@ -117,6 +117,7 @@ class Transport:
                     self.process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     self.close_reason = "Native worker did not exit after a local stop request."
+                    self.cleanup_unresolved = bool(self.tasks)
                     return False
         # The native worker has exited. Close any helper processes in the new
         # process group we created for it (MCP servers can otherwise outlive it).
