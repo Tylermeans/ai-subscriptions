@@ -171,15 +171,24 @@ may be necessary; choose an earlier threshold for large tasks.
 
 Managed mode supports interactive terminal sessions, including a terminal
 inside VS Code. Start in an existing directory/worktree; the launcher deliberately
-rejects resume/fork, new-worktree, remote, background, print-only, custom settings,
-and native administrative subcommands in managed mode.
+rejects new-worktree, remote, background, print-only, custom settings, Codex
+resume/fork, and native administrative subcommands in managed mode.
+
+Claude can resume native history: `--resume` (picker), `--resume ID`, `-r ID`,
+`--continue`/`-c`, optionally with `--fork-session`. These open the first launch
+only and are never replayed. A resumed conversation lives in the profile that
+wrote it, so startup stays on that profile even at the handoff threshold, and a
+later handoff continues from a checkpoint on the next account as usual. The run
+binds to the resumed session; with the bare `--resume` picker it follows the one
+conversation picked before any prompt or tool runs. Changing conversations after
+that (`/resume` or `/clear` inside the session) still suspends handoff.
 
 Allowed arguments:
 
 | Provider | Options |
 | --- | --- |
 | Codex | `--model`/`-m`, `--sandbox`/`-s` (`read-only` or `workspace-write`), `--ask-for-approval`/`-a`, `--search`, `--no-alt-screen`, `--no-daemon` |
-| Claude | `--model`, `--effort`, `--permission-mode` (`manual`/`default`, `plan`, `acceptEdits`, `auto`, `dontAsk`), `--chrome`, `--no-chrome`, `--verbose` |
+| Claude | `--model`, `--effort`, `--permission-mode` (`manual`/`default`, `plan`, `acceptEdits`, `auto`, `dontAsk`), `--chrome`, `--no-chrome`, `--verbose`; first launch only: `--resume`/`-r` [ID], `--continue`/`-c`, `--fork-session` |
 
 Without explicit permission options, managed Codex uses `workspace-write` and
 `on-request`; managed Claude uses `manual`. These explicit options are preserved

@@ -689,6 +689,94 @@ class HandoffTests(unittest.TestCase):
                 h.managed_args("claude", args)
         self.assertIn("--chrome", h.managed_args("claude", ["--chrome"])[0])
 
+    def test_claude_resume_flags_open_the_first_launch_only(self):
+        cases = {
+            ("--resume",): ([], ["--resume"]),
+            ("--chrome", "--resume"): (["--chrome"], ["--resume"]),
+            ("--resume", "abc", "--chrome"): (["--chrome"], ["--resume", "abc"]),
+            ("-r", "abc"): ([], ["-r", "abc"]),
+            ("--resume=abc", "Fix bug"): (["Fix bug"], ["--resume=abc"]),
+            ("Fix bug", "--resume"): (["Fix bug"], ["--resume"]),
+            ("--chrome", "-c"): (["--chrome"], ["-c"]),
+            ("--continue", "--fork-session"): ([], ["--continue", "--fork-session"]),
+            ("--resume", "abc", "--fork-session"): ([], ["--resume", "abc", "--fork-session"]),
+            # A value option's value is never read as a resume flag or its ID.
+            ("--permission-mode", "auto", "-r", "abc"): (["--permission-mode", "auto"], ["-r", "abc"]),
+            ("--model", "opus", "--resume"): (["--model", "opus"], ["--resume"]),
+        }
+        for args, expected in cases.items():
+            with self.subTest(args=args):
+                rest, resume = h.initial_args("claude", list(args))
+                self.assertEqual((rest, resume), expected)
+                options, _ = h.managed_args("claude", rest)
+                self.assertFalse(set(options) & {"--resume", "-r", "--continue", "-c", "--fork-session"})
+        for args in (["--resume", "--continue"], ["-c", "-r"], ["--fork-session"], ["--continue=x"]):
+            with self.subTest(args=args), self.assertRaises(app.UserError):
+                h.initial_args("claude", args)
+        # Codex resume is a native subcommand; managed mode still rejects it.
+        self.assertEqual(h.initial_args("codex", ["resume", "--last"]), (["resume", "--last"], []))
+        with self.assertRaises(app.UserError):
+            h.managed_args("codex", h.initial_args("codex", ["resume", "--last"])[0])
+
+    def resumed_run(self):
+        run = h.Run.create(self.store, "claude", self.cwd)
+        attempt = run.begin(self.profile("claude1", "claude"), resumed=True)
+        def event(name, session, **extra):
+            return h.hook_event(run, {"hook_event_name": name, "session_id": session, "cwd": str(self.cwd),
+                                      "permission_mode": "default", **extra}, attempt)
+        return run, event
+
+    def test_resumed_launch_binds_the_resumed_session(self):
+        run, event = self.resumed_run()
+        output, _ = event("SessionStart", "old-session", source="resume")
+        self.assertIn("supervised by ai-sub", json.dumps(output))
+        state = run.read()
+        self.assertEqual((state["session_id"], state["status"], state["fault"]), ("old-session", "monitoring", None))
+        event("SessionStart", "other-session", source="resume")
+        self.assertEqual(run.read()["session_id"], "old-session")
+        self.assertIn("claude --resume", run.read()["fault"])
+
+    def test_resume_picker_follows_one_pick_before_any_work(self):
+        run, event = self.resumed_run()
+        event("SessionStart", "picker-session", source="startup")
+        event("SessionStart", "picked-session", source="resume")
+        state = run.read()
+        self.assertEqual((state["session_id"], state["fault"]), ("picked-session", None))
+        event("UserPromptSubmit", "picked-session", prompt="Continue the import")
+        self.assertEqual(run.read()["prompts"], ["Continue the import"])
+        event("SessionStart", "third-session", source="resume")
+        self.assertEqual(run.read()["session_id"], "picked-session")
+        self.assertIsNotNone(run.read()["fault"])
+
+    def test_resume_picker_cannot_rebind_after_work_starts(self):
+        run, event = self.resumed_run()
+        event("SessionStart", "first-session", source="startup")
+        event("UserPromptSubmit", "first-session", prompt="Start something new")
+        event("SessionStart", "later-session", source="resume")
+        state = run.read()
+        self.assertEqual(state["session_id"], "first-session")
+        self.assertIsNotNone(state["fault"])
+
+    def test_plain_launch_still_ignores_a_resumed_first_session(self):
+        run = h.Run.create(self.store, "claude", self.cwd)
+        attempt = run.begin(self.profile("claude1", "claude"))
+        h.hook_event(run, {"hook_event_name": "SessionStart", "session_id": "old-session", "source": "resume",
+                           "cwd": str(self.cwd)}, attempt)
+        self.assertIsNone(run.read()["session_id"])
+
+    def test_resume_stays_on_the_profile_that_holds_the_conversation(self):
+        current = self.profile("current", "claude")
+        standby = self.profile("midwest", "claude")
+        self.save(current, 100)
+        self.save(standby, 1)
+        options, _ = h.managed_args("claude", [])
+        with patch.object(app, "identity"), patch.object(app, "refresh"), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            target, launch, source = h.initial_profile(self.store, current, options, route=False)
+        self.assertEqual((target, source), (current, None))
+        self.assertEqual(launch["options"], options)
+        self.assertIn("Resuming on claude/current", output.getvalue())
+
     def test_hook_overlay_does_not_bypass_native_trust_and_keeps_statusline(self):
         profile = self.profile("claude1", "claude")
         with patch.object(app, "binary", return_value="claude"):
@@ -788,6 +876,19 @@ class HandoffTests(unittest.TestCase):
         self.save(self.two, 10)
         self.exercise_supervisor()
 
+    def test_supervisor_resumes_claude_once_and_hands_off_without_resume(self):
+        for resume in (["--resume", "old-session"], ["--resume"]):
+            with self.subTest(resume=resume):
+                self.tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(self.tmp.cleanup)
+                self.cwd = Path(self.tmp.name).resolve()
+                self.store = app.Store(self.cwd / "private")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    h.configure(self.store, "on")
+                self.one, self.two = self.profile("one", "claude"), self.profile("two", "claude")
+                self.save(self.two, 10)
+                self.exercise_supervisor(resume=resume)
+
     def test_supervisor_allows_claude_worktree_tools_and_restarts_in_launch_directory(self):
         self.one, self.two = self.profile("one", "claude"), self.profile("two", "claude")
         self.save(self.one, 91)
@@ -841,7 +942,35 @@ assert state.get('handoff_path') is None
         self.assertEqual(result, 0)
         self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/midwest")
 
-    def exercise_supervisor(self, cross=False, stale_on_exit=False, work_elsewhere=False, **checkpoint_options):
+    def test_supervisor_resumes_on_the_account_that_holds_the_conversation(self):
+        current = self.profile("current", "claude")
+        standby = self.profile("midwest", "claude")
+        self.save(current, 100)
+        self.save(standby, 1)
+        fake = self.cwd / "claude"
+        fake.write_text("#!" + sys.executable + "\n" + '''
+import json, os, pathlib, sys
+state = json.loads((pathlib.Path(os.environ['AI_SUB_RUN_DIR']) / 'run.json').read_text())
+assert sys.argv[-2:] == ['--resume', 'old-session'], sys.argv
+assert 'startup_route' not in state
+assert state['resume_launch'] == 'pending'
+(pathlib.Path.cwd() / 'started-profile.txt').write_text(os.environ['AI_SUB_PROFILE'])
+''')
+        fake.chmod(0o700)
+        with patch.object(app, "binary", return_value=str(fake)), patch.object(app, "identity"), \
+                patch.object(app, "refresh"), patch.object(h, "monitor"), \
+                patch.object(h.Path, "cwd", return_value=self.cwd), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(h.termios, "tcgetattr", return_value=[]), patch.object(h.termios, "tcsetattr"), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            result = h.supervise(self.store, current, ["--chrome", "--resume", "old-session"])
+        self.assertEqual(result, 0)
+        self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/current")
+        self.assertIn("Resuming on claude/current", output.getvalue())
+
+    def exercise_supervisor(self, cross=False, stale_on_exit=False, work_elsewhere=False, resume=None,
+                            **checkpoint_options):
         # This fixture exercises a limit reached during work, after startup routing.
         self.save(self.one, 10)
         fake = self.cwd / "fake-cli"
@@ -864,7 +993,13 @@ def shutdown(*args):
 if os.environ["AI_SUB_PROFILE"].endswith("/one"):
     signal.signal(signal.SIGTERM, shutdown)
     record("outgoing started")
-    hook("SessionStart")
+    if RESUME_ARGS:
+        # Resume flags come last, so a bare --resume cannot swallow the prompt.
+        assert sys.argv[-len(RESUME_ARGS):] == RESUME_ARGS, sys.argv
+        assert sys.argv[-len(RESUME_ARGS) - 1] == "Fix bug without deploying", sys.argv
+        hook("SessionStart", source="resume")
+    else:
+        hook("SessionStart")
     deadline = time.time() + 8
     while not state().get("pending") and time.time() < deadline: time.sleep(.02)
     assert state().get("pending"), "No handoff request"
@@ -895,6 +1030,8 @@ else:
     assert saved["checkpoint"]["constraints"] == ["Do not deploy"]
     assert saved["user_prompts"] == ["Fix bug without deploying"]
     assert "Fix bug without deploying" not in sys.argv
+    if state()["provider"] == "claude":  # Codex uses -c for its own config overrides.
+        assert not set(sys.argv) & {"--resume", "-r", "--continue", "-c", "--fork-session", "old-session"}, sys.argv
     assert any("Continue the existing task" in arg for arg in sys.argv) == SHOULD_CONTINUE
     assert saved["to_profile"] == os.environ["AI_SUB_PROFILE"]
     if saved["from_profile"].startswith("codex/") and state()["provider"] == "claude":
@@ -916,6 +1053,7 @@ else:
              .replace("CHECKPOINT", repr(self.checkpoint(**checkpoint_options)))
              .replace("CLAUDE_HOME", repr(str(self.store.profile("claude", "two")["home"]) if cross else ""))
              .replace("WORK_ELSEWHERE", repr(work_elsewhere))
+             .replace("RESUME_ARGS", repr(resume))
              .replace("SHOULD_CONTINUE", repr(not any(checkpoint_options.values()))))
         fake.chmod(0o700)
         for provider in app.PROVIDERS:
@@ -949,7 +1087,7 @@ else:
                 self.assertFalse((self.cwd / "continued.txt").exists())
                 self.assertEqual(len(list((self.store.home / "runs").glob("*/handoff-1.json"))), 1)
                 return
-            result = h.supervise(self.store, self.one, extra + ["Fix bug without deploying"])
+            result = h.supervise(self.store, self.one, extra + ["Fix bug without deploying"] + (resume or []))
         self.assertEqual(result, 0)
         self.assertEqual((self.cwd / "order.txt").read_text().splitlines(),
                          ["outgoing started", "outgoing exited", "replacement started"])

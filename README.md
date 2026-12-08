@@ -275,10 +275,13 @@ commands also work in VS Code's integrated terminal:
 | Codex with the default profile | `ai-sub run codex` |
 | Codex with the `personal` profile | `ai-sub run codex personal` |
 | Claude with Chrome integration | `ai-sub run claude work -- --chrome` |
+| Resume an earlier Claude conversation | `claude --resume` (picker), `claude --resume ID` or `claude --continue`; add `--chrome` as needed |
 | Start with an initial task | `ai-sub run claude work -- "Fix the failing inventory test; do not deploy."` |
 
 Pass native CLI options or an initial task after `--`. Use an existing worktree;
-managed mode does not create a new one or resume native session history.
+managed mode does not create a new one. Claude's `--resume` and `--continue`
+reopen native history on the profile that holds it; a later handoff continues
+from a checkpoint.
 See [supported managed arguments](references/handoff.md#supported-launch-modes).
 
 In Codex, `$ai-subscriptions` invokes the shared skill. As with Claude, automatic
@@ -328,8 +331,9 @@ These are shell functions invoking the installed official CLIs. They do not
 replace binaries or hot-swap credentials inside a running CLI. Automatic moves
 still require fresh standby quota and a safe checkpoint; a replacement CLI
 continues in the same worktree with task notes, not full native chat history.
-Native resume/fork and other unsupported managed options produce a visible
-error rather than silently disabling supervision.
+Claude `--resume`/`--continue` work in managed mode. Codex resume/fork and other
+unsupported managed options produce a visible error rather than silently
+disabling supervision.
 
 Interactive `claude login` (an ai-sub alias for `claude auth login`) and
 `claude auth login` run the official subscription login for the selected profile,
@@ -619,7 +623,7 @@ may contain confidential project context; do not put secrets in them.
 | Claude keeps retrying a weekly limit | Cancel the retry, exit to your shell, then launch an available profile explicitly. A failed turn cannot create the task checkpoint needed for a safe mid-session handoff. |
 | Auto is on but no switch occurs | Check `ai-sub sessions` and `ai-sub status`. A fresh eligible standby, trusted hooks and a safe checkpoint are all required. |
 | Only a weekly window appears | The chart shows it accurately, but current standby selection also requires a short window. Missing is not zero. |
-| Native resume/worktree/print options are rejected | Use a supported interactive launch in an existing worktree, or disable automatic mode for native passthrough. |
+| Codex resume, worktree or print options are rejected | Use a supported interactive launch in an existing worktree, or disable automatic mode for native passthrough. |
 
 ## Update, validate and remove
 
