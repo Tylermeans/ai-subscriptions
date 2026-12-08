@@ -489,8 +489,12 @@ def initial_args(provider, extra):
     return rest, resume
 
 
-def managed_args(provider, extra):
-    """Keep replayable settings; a prompt is sent once, never replayed on the next account."""
+def managed_args(provider, extra, default_mode=True):
+    """Keep replayable settings; a prompt is sent once, never replayed on the next account.
+
+    default_mode=False leaves out Claude's default --permission-mode: a resumed
+    conversation then keeps the mode Claude restores, which hooks report.
+    """
     values = ({"-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval"} if provider == "codex"
               else {"--model", "--effort", "--permission-mode"})
     flags = ({"--search", "--no-alt-screen", "--no-daemon"} if provider == "codex"
@@ -529,7 +533,7 @@ def managed_args(provider, extra):
             options += ["--sandbox", "workspace-write"]
         if not any(k in options for k in ("-a", "--ask-for-approval")):
             options += ["--ask-for-approval", "on-request"]
-    elif "--permission-mode" not in options:
+    elif "--permission-mode" not in options and default_mode:
         options += ["--permission-mode", "manual"]
     return options, prompt
 
@@ -537,7 +541,11 @@ def managed_args(provider, extra):
 def replacement_launch(state, target):
     """Use native target options; Codex model/approval flags must never reach Claude."""
     if state["provider"] == target["provider"]:
-        return {"provider": target["provider"], "options": state["launch_options"],
+        options = list(state["launch_options"])
+        if target["provider"] == "claude" and "--permission-mode" not in options:
+            # A resume start leaves the mode to Claude; a replacement always names one.
+            options += ["--permission-mode", "manual"]
+        return {"provider": target["provider"], "options": options,
                 "settings": state.get("launch_settings", {})}
     if (state["provider"], target["provider"]) != ("codex", "claude"):
         raise app.UserError("Only Codex to Claude cross-provider handoffs are supported.")
@@ -798,7 +806,8 @@ def supervise(store, profile, extra):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise app.UserError("Automatic handoff requires an interactive terminal. Use auto off for scripts.")
     extra, resume_with = initial_args(profile["provider"], extra)
-    options, prompt = managed_args(profile["provider"], extra)
+    # Claude restores a resumed conversation's permission mode unless one is passed.
+    options, prompt = managed_args(profile["provider"], extra, default_mode=not resume_with)
     profile, launch, startup_source = initial_profile(store, profile, options, route=not resume_with)
     options, settings = launch["options"], launch["settings"]
     cwd = Path.cwd().resolve()

@@ -29,6 +29,9 @@ class Transport:
         self.tasks = set()
         self.outcome = None
         self.close_reason = None
+        # Set by close() when native tasks or terminals were left unresolved: a
+        # vanished worker process group is then no proof the work has stopped.
+        self.cleanup_unresolved = False
 
     def record(self, kind, content):
         self.conversation.append(kind, content, self.account)
@@ -42,7 +45,7 @@ class Transport:
         self.process = subprocess.Popen(command, cwd=self.conversation.read()["cwd"], env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1, start_new_session=True)
-        self.conversation.update(worker_pid=self.process.pid, worker_stopped=False)
+        self.conversation.update(worker_pid=self.process.pid, worker_stopped=False, worker_tasks_unresolved=False)
         def read():
             try:
                 for line in self.process.stdout:
@@ -138,6 +141,7 @@ class Transport:
         for stream in (self.process.stdin, self.process.stdout):
             with contextlib.suppress(OSError, ValueError):
                 stream.close()
+        self.cleanup_unresolved = bool(self.tasks)
         return safe and not self.tasks
 
 
@@ -390,7 +394,9 @@ class Codex(Transport):
                 except app.UserError as exc:
                     self.close_reason = str(exc)
                     clean = False
-        return super().close() and clean
+        stopped = super().close()
+        self.cleanup_unresolved = self.cleanup_unresolved or not clean
+        return stopped and clean
 
 
 ADAPTERS = {"claude": Claude, "codex": Codex}

@@ -714,6 +714,12 @@ class HandoffTests(unittest.TestCase):
         for args in (["--resume", "--continue"], ["-c", "-r"], ["-rabc", "-c"], ["--fork-session"], ["--continue=x"]):
             with self.subTest(args=args), self.assertRaises(app.UserError):
                 h.initial_args("claude", args)
+        # A resume start leaves the permission mode to Claude unless one is given.
+        self.assertNotIn("--permission-mode", h.managed_args("claude", [], default_mode=False)[0])
+        self.assertEqual(h.managed_args("claude", ["--permission-mode", "plan"], default_mode=False)[0],
+                         ["--permission-mode", "plan"])
+        launch = h.replacement_launch({"provider": "claude", "launch_options": ["--chrome"]}, {"provider": "claude"})
+        self.assertEqual(launch["options"], ["--chrome", "--permission-mode", "manual"])
         # Codex resume is a native subcommand; managed mode still rejects it.
         self.assertEqual(h.initial_args("codex", ["resume", "--last"]), (["resume", "--last"], []))
         with self.assertRaises(app.UserError):
@@ -999,9 +1005,10 @@ def state(): return json.loads(state_path.read_text())
 assert pathlib.Path(sys.argv[0]).name == state()["provider"]
 def record(text):
     with (root / "order.txt").open("a") as f: f.write(text + "\\n")
+MODE = "plan" if RESUME_ARGS else "default"  # A resumed conversation restored in plan mode.
 def hook(event, **extra):
     data = {"hook_event_name": event, "session_id": os.environ["AI_SUB_PROFILE"],
-            "cwd": str(pathlib.Path.cwd()), "source": "startup", "permission_mode": "default", **extra}
+            "cwd": str(pathlib.Path.cwd()), "source": "startup", "permission_mode": MODE, **extra}
     return subprocess.run([sys.executable, HOOK], input=json.dumps(data), text=True,
                           capture_output=True, timeout=30)
 def shutdown(*args):
@@ -1014,6 +1021,7 @@ if os.environ["AI_SUB_PROFILE"].endswith("/one"):
         # Resume flags come last, so a bare --resume cannot swallow the prompt.
         assert sys.argv[-len(RESUME_ARGS):] == RESUME_ARGS, sys.argv
         assert sys.argv[-len(RESUME_ARGS) - 1] == "Fix bug without deploying", sys.argv
+        assert "--permission-mode" not in sys.argv, sys.argv  # Claude restores the saved mode.
         hook("SessionStart", source="fork" if "--fork-session" in RESUME_ARGS else "resume")
     else:
         hook("SessionStart")
@@ -1047,6 +1055,8 @@ else:
     assert saved["checkpoint"]["constraints"] == ["Do not deploy"]
     assert saved["user_prompts"] == ["Fix bug without deploying"]
     assert "Fix bug without deploying" not in sys.argv
+    if RESUME_ARGS:  # The mode the resumed session reported carries to the next account.
+        assert sys.argv[sys.argv.index("--permission-mode") + 1] == "plan", sys.argv
     if state()["provider"] == "claude":  # Codex uses -c for its own config overrides.
         assert not set(sys.argv) & {"--resume", "-r", "--continue", "-c", "--fork-session", "old-session"}, sys.argv
     assert any("Continue the existing task" in arg for arg in sys.argv) == SHOULD_CONTINUE

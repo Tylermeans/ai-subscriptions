@@ -58,11 +58,15 @@ def worker_gone(conversation):
 
     The worker is started as a session leader, so its pid is its group id. A
     crashed console or a restart leaves worker_stopped false; re-check the group
-    instead of blocking forever. Anything unclear keeps the conversation blocked.
+    instead of blocking forever. A close that left native tasks or terminals
+    unresolved is never cleared this way: those can outlive the worker's group.
+    Anything unclear keeps the conversation blocked.
     """
     data = conversation.read()
     if data.get("worker_stopped") is not False:
         return True
+    if data.get("worker_tasks_unresolved") is not False:
+        return False
     pid = data.get("worker_pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
@@ -421,18 +425,20 @@ class Console:
             self.conversation.append("error", message)
             self.events.put(("notice", message))
         finally:
+            unresolved = False
             if adapter:
                 try:
                     safe = adapter.close()
+                    unresolved = not safe and adapter.cleanup_unresolved
                 except (OSError, app.UserError):
-                    safe = False
+                    safe, unresolved = False, True
                 if not safe and adapter.close_reason:
                     self.conversation.append("error", adapter.close_reason)
                     self.events.put(("notice", adapter.close_reason))
             if outcome in ("interrupted", "limited"):
                 self.conversation.append("interrupted", {"reason": outcome,
                     "worker_stopped": safe, "instruction": "Inspect unfinished operations before retrying."})
-            self.conversation.update(status=outcome, worker_stopped=safe)
+            self.conversation.update(status=outcome, worker_stopped=safe, worker_tasks_unresolved=unresolved)
             self.events.put(("finished", {"outcome": outcome, "safe": safe}))
 
     def handle_event(self, kind, value):

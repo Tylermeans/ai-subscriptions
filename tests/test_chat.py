@@ -323,7 +323,7 @@ raise SystemExit(ai_sub.main([]))
     def test_reopen_after_crash_unblocks_once_the_recorded_worker_group_is_gone(self):
         gone = subprocess.Popen(["true"], start_new_session=True)
         gone.wait()
-        self.conversation.update(worker_pid=gone.pid, worker_stopped=False)
+        self.conversation.update(worker_pid=gone.pid, worker_stopped=False, worker_tasks_unresolved=False)
         console = chat.Console(self.store, self.conversation, "claude/one", self.output.append)
         self.addCleanup(console.close)
         self.assertFalse(console.blocked)
@@ -332,7 +332,7 @@ raise SystemExit(ai_sub.main([]))
     def test_live_recorded_worker_blocks_until_its_group_exits(self):
         live = subprocess.Popen(["sleep", "30"], start_new_session=True)
         self.addCleanup(lambda: live.poll() is None and (live.kill(), live.wait()))
-        self.conversation.update(worker_pid=live.pid, worker_stopped=False)
+        self.conversation.update(worker_pid=live.pid, worker_stopped=False, worker_tasks_unresolved=False)
         console = chat.Console(self.store, self.conversation, "claude/one", self.output.append)
         self.addCleanup(console.close)
         self.assertTrue(console.blocked)
@@ -350,6 +350,41 @@ raise SystemExit(ai_sub.main([]))
         for record in ({"worker_pid": None}, {"worker_pid": True}, {"worker_pid": 1}):
             self.conversation.update(worker_stopped=False, **record)
             self.assertFalse(chat.worker_gone(self.conversation))
+
+    def test_failed_task_cleanup_stays_blocked_after_the_worker_group_exits(self):
+        gone = subprocess.Popen(["true"], start_new_session=True)
+        gone.wait()
+        # A record from before this flag existed is treated as unresolved.
+        self.conversation.update(worker_pid=gone.pid, worker_stopped=False)
+        self.assertFalse(chat.worker_gone(self.conversation))
+
+        class Leftover:
+            limited, close_reason, cleanup_unresolved = False, "Native tasks are still running.", True
+            def __init__(self, *args): pass
+            def interrupt(self): pass
+            def run(self, prompt): return "finished"
+            def close(self): return False
+        with patch.dict(chat.ADAPTERS, {"claude": Leftover}), \
+                patch.object(chat, "account_candidates", return_value=[self.store.profile("claude", "one")]), \
+                patch.object(app, "identity"):
+            self.console.run_worker()
+        data = self.conversation.read()
+        self.assertEqual((data["worker_stopped"], data["worker_tasks_unresolved"]), (False, True))
+        self.assertFalse(chat.worker_gone(self.conversation))
+        console = chat.Console(self.store, self.conversation, "claude/one", self.output.append)
+        self.addCleanup(console.close)
+        self.assertTrue(console.blocked)
+        with patch.object(chat, "source_is_active", return_value=False), self.assertRaises(app.UserError):
+            console.begin()
+
+    def test_close_marks_unresolved_native_tasks(self):
+        adapter = providers.Transport(self.store, self.claude, self.conversation, lambda *_: None)
+        adapter.start([sys.executable, "-c", "print('{}', flush=True)"])
+        self.assertEqual(adapter.receive(time.monotonic() + 5), {})
+        self.assertIs(self.conversation.read()["worker_tasks_unresolved"], False)
+        adapter.tasks.add("task-1")
+        self.assertFalse(adapter.close())
+        self.assertTrue(adapter.cleanup_unresolved)
 
     def test_stop_during_limited_cleanup_does_not_start_another_account(self):
         self.console.worker = object()

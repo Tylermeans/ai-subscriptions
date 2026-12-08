@@ -181,7 +181,10 @@ wrote it, so startup stays on that profile even at the handoff threshold, and a
 later handoff continues from a checkpoint on the next account as usual. The run
 binds to the resumed session; with the bare `--resume` picker it follows the one
 conversation picked before any prompt or tool runs. Changing conversations after
-that (`/resume` or `/clear` inside the session) still suspends handoff.
+that (`/resume` or `/clear` inside the session) still suspends handoff. Without
+`--permission-mode`, a resumed conversation keeps the mode Claude restores for it
+(managed mode adds no `manual` default); the mode its hooks report is carried to
+the next account, and an unsupported one suspends handoff.
 
 Allowed arguments:
 
