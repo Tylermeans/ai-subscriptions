@@ -59,13 +59,19 @@ def source_is_active(conversation):
     state = app.read_json(path, {})
     if not state.get("active"):
         return False
-    try:
-        os.kill(state["supervisor_pid"], 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except (PermissionError, KeyError, TypeError):
-        return True
+    # A killed supervisor can leave its native child running: check both.
+    for key in ("supervisor_pid", "child_pid"):
+        pid = state.get(key)
+        if pid is None and key == "child_pid":
+            continue
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            continue
+        except (PermissionError, TypeError):
+            return True
+    return False
 
 
 class Console:

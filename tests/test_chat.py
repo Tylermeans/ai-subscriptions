@@ -375,6 +375,35 @@ raise SystemExit(ai_sub.main([]))
         adapter.process = exited
         self.assertTrue(adapter.close())
 
+    def test_codex_running_at_close_always_checks_its_terminals(self):
+        exited = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, start_new_session=True)
+        exited.wait()
+        adapter = providers.Codex(self.store, self.codex, self.conversation, lambda *_: None)
+        adapter.process, adapter.thread_id = exited, "thread-1"
+        # Alive at the status read, gone a moment later: the cleanup must still run.
+        with patch.object(exited, "poll", side_effect=[None] + [0] * 10), \
+                patch.object(adapter, "request", return_value={}) as request:
+            adapter.close()
+        self.assertIn("thread/backgroundTerminals/list", [c.args[0] for c in request.call_args_list])
+
+    def test_dead_supervisor_with_a_live_native_child_is_still_active(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        live = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: live.poll() is None and (live.kill(), live.wait()))
+        run = self.root / "run.json"
+        self.conversation.update(source_run=str(run))
+        app.write_json(run, {"active": True, "supervisor_pid": dead.pid, "child_pid": live.pid})
+        self.assertTrue(chat.source_is_active(self.conversation))
+        live.kill()
+        live.wait()
+        self.assertFalse(chat.source_is_active(self.conversation))
+        app.write_json(run, {"active": True, "supervisor_pid": dead.pid})
+        self.assertFalse(chat.source_is_active(self.conversation))
+        app.write_json(run, {"active": True})
+        self.assertTrue(chat.source_is_active(self.conversation))
+
     def test_stop_during_limited_cleanup_does_not_start_another_account(self):
         self.console.worker = object()
         self.console.stop()

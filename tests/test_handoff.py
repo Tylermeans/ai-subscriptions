@@ -697,6 +697,8 @@ class HandoffTests(unittest.TestCase):
             ("-r", "abc"): ([], ["-r", "abc"]),
             ("-rabc", "Fix bug"): (["Fix bug"], ["-rabc"]),
             ("-r-incident",): ([], ["-r-incident"]),
+            ("-r=incident",): ([], ["-r=incident"]),
+            ("--resume", "-"): ([], ["--resume", "-"]),
             ("--resume=abc", "Fix bug"): (["Fix bug"], ["--resume=abc"]),
             ("Fix bug", "--resume"): (["Fix bug"], ["--resume"]),
             ("--chrome", "-c"): (["--chrome"], ["-c"]),
@@ -978,6 +980,12 @@ state = json.loads((pathlib.Path(os.environ['AI_SUB_RUN_DIR']) / 'run.json').rea
 assert sys.argv[-2:] == ['--resume', 'old-session'], sys.argv
 assert 'startup_route' not in state
 assert state['resume_launch'] == 'pending'
+import time
+run_json = pathlib.Path(os.environ['AI_SUB_RUN_DIR']) / 'run.json'
+deadline = time.time() + 5  # The supervisor records the child right after starting it.
+while json.loads(run_json.read_text()).get('child_pid') != os.getpid() and time.time() < deadline:
+    time.sleep(.02)
+assert json.loads(run_json.read_text()).get('child_pid') == os.getpid(), 'child_pid not recorded'
 (pathlib.Path.cwd() / 'started-profile.txt').write_text(os.environ['AI_SUB_PROFILE'])
 ''')
         fake.chmod(0o700)
@@ -1036,8 +1044,13 @@ assert 'startup_route' not in state
         self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/current")
         self.assertIn("claude/midwest no longer qualifies; starting claude/current instead", output.getvalue())
 
+    def test_replacement_sign_in_failure_keeps_the_checkpoint_and_is_not_retried(self):
+        self.one, self.two = self.profile("one", "claude"), self.profile("two", "claude")
+        self.save(self.two, 10)
+        self.exercise_supervisor(resume=["--resume", "old-session"], login_fails_on_exit=True)
+
     def exercise_supervisor(self, cross=False, stale_on_exit=False, work_elsewhere=False, resume=None,
-                            **checkpoint_options):
+                            login_fails_on_exit=False, **checkpoint_options):
         # This fixture exercises a limit reached during work, after startup routing.
         self.save(self.one, 10)
         fake = self.cwd / "fake-cli"
@@ -1138,8 +1151,11 @@ else:
                 stopped.wait(.02)
 
         def identity(store, profile):
-            if stale_on_exit and (self.cwd / "order.txt").exists() and "outgoing exited" in (self.cwd / "order.txt").read_text():
+            exited = (self.cwd / "order.txt").exists() and "outgoing exited" in (self.cwd / "order.txt").read_text()
+            if stale_on_exit and exited:
                 self.save(profile, 10, observed=time.time() - 301)
+            if login_fails_on_exit and exited:
+                raise app.LoginNeeded(f"{app.profile_key(profile)} is signed out.", profile)
 
         with patch.object(app, "binary", side_effect=lambda provider: str(self.cwd / provider)), \
                 patch.object(app, "identity", side_effect=identity), \
@@ -1151,6 +1167,14 @@ else:
                 patch.object(h.termios, "tcgetattr", return_value=[]), patch.object(h.termios, "tcsetattr"), \
                 contextlib.redirect_stderr(io.StringIO()):
             extra = ["--model", "codex-model", "--search"] if cross else []
+            if login_fails_on_exit:
+                # The shell wrapper retries LoginNeeded by rerunning the original
+                # arguments; after a handoff that would replay the prompt and --resume.
+                with self.assertRaisesRegex(app.UserError, "checkpoint retained") as raised:
+                    h.supervise(self.store, self.one, ["Fix bug without deploying"] + (resume or []))
+                self.assertNotIsInstance(raised.exception, app.LoginNeeded)
+                self.assertEqual((self.cwd / "order.txt").read_text().splitlines(), ["outgoing started", "outgoing exited"])
+                return
             if stale_on_exit:
                 with self.assertRaisesRegex(app.UserError, "Replacement no longer qualifies"):
                     h.supervise(self.store, self.one, extra + ["Fix bug without deploying"])

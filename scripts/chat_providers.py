@@ -380,12 +380,13 @@ class Codex(Transport):
 
     def close(self):
         clean = True
-        if self.process and self.process.poll() is not None and self.thread_id:
+        running = bool(self.process) and self.process.poll() is None
+        if self.process and not running and self.thread_id:
             # It exited before its background terminals could be listed; they run
             # in their own sessions, so a gone process group proves nothing.
             self.close_reason = "Codex exited before its background terminals could be checked."
             clean = False
-        if self.process and self.process.poll() is None and self.thread_id:
+        if running and self.thread_id:
             for thread in {self.thread_id, *self.child_threads}:
                 try:
                     self.request("thread/backgroundTerminals/clean", {"threadId": thread}, closing=True)

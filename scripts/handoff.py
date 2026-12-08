@@ -459,7 +459,7 @@ def initial_args(provider, extra):
             rest += extra[i:i + 2]
             i += 2
             continue
-        if arg.startswith("-r") and len(arg) > 2 and arg[2] != "=":
+        if arg.startswith("-r") and len(arg) > 2:
             # The native CLI also reads an attached short value: -r<ID>.
             if chosen:
                 raise app.UserError("Give one of --resume or --continue.")
@@ -478,7 +478,7 @@ def initial_args(provider, extra):
             # Like the native CLI: a bare --resume takes the next word as its
             # session ID or search term; without one it opens the picker.
             if key in ("--resume", "-r") and not equals and i + 1 < len(extra) \
-                    and not extra[i + 1].startswith("-"):
+                    and (not extra[i + 1].startswith("-") or extra[i + 1] == "-"):
                 i += 1
                 resume.append(extra[i])
         else:
@@ -833,10 +833,17 @@ def supervise(store, profile, extra):
             route_lost = False
             try:
                 app.identity(store, profile)
-            except (app.UserError, OSError, subprocess.SubprocessError):
-                if not startup_source:
+            except (app.UserError, OSError, subprocess.SubprocessError) as exc:
+                if startup_source:
+                    route_lost = True  # The optional startup target could not be verified.
+                elif expected_target:
+                    # A replacement after a real handoff. A plain UserError, never
+                    # LoginNeeded: the shell wrapper's sign-in retry would rerun the
+                    # original arguments (prompt, --resume) instead of the checkpoint.
+                    raise app.UserError(f"{app.clean_text(str(exc))} No new CLI started; checkpoint retained: "
+                                        f"{run.read().get('handoff_path')}") from None
+                else:
                     raise
-                route_lost = True  # The optional startup target could not be verified.
             profile = store.profile(profile["provider"], profile["name"])
             hooks_ok = not route_lost and preflight(store, profile, cwd)
             if expected_target:
@@ -877,6 +884,8 @@ def supervise(store, profile, extra):
             env.update(AI_SUB_RUN_DIR=str(run.directory), AI_SUB_RUN_ATTEMPT=attempt)
             print(f"Starting {app.profile_key(profile)} in {cwd}", file=sys.stderr, flush=True)
             child = subprocess.Popen(command, cwd=cwd, env=env)
+            with run.edit() as state:
+                state["child_pid"] = child.pid
             stopped = threading.Event()
             worker = threading.Thread(target=monitor, args=(store, run, profile, stopped, attempt), daemon=True)
             worker.start()
