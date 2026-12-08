@@ -21,6 +21,9 @@ import ai_sub as app
 MAX_SWITCHES = 8
 LEASE_SECONDS = 20
 CLAUDE_MODES = {"manual", "default", "plan", "acceptEdits", "auto", "dontAsk"}
+# SessionStart sources for a reopened conversation: --resume/--continue keep its
+# session id; --fork-session starts a new id (checked against Claude Code).
+RESUMED_SOURCES = ("resume", "fork")
 LEGACY_DIRECTORY_FAULT = "Session directory changed; automatic handoff suspended."
 CHECKPOINT_REQUEST = '''AI-SUB HANDOFF REQUEST: Pause this task at a safe boundary for an account change.
 Finish or wait for all running commands, subagents, background jobs, and scheduled wakeups.
@@ -272,21 +275,21 @@ def hook_event(run, payload, attempt):
             return {}, False
         source = payload.get("source")
         if not state.get("session_id"):
-            sources = ("startup", "resume", None) if state.get("resume_launch") else ("startup", None)
+            sources = ("startup", None, *RESUMED_SOURCES) if state.get("resume_launch") else ("startup", None)
             if event != "SessionStart" or source not in sources:
                 return {}, False
             state["session_id"] = session
-            if source == "resume":
+            if source in RESUMED_SOURCES:
                 state["resume_launch"] = "bound"
         if session != state["session_id"]:
-            if event == "SessionStart" and source == "resume" and state.get("resume_launch") == "pending":
+            if event == "SessionStart" and source in RESUMED_SOURCES and state.get("resume_launch") == "pending":
                 # A bare --resume can open a fresh session before the person picks
                 # a conversation in the native picker. Follow that one pick, before
                 # any prompt or tool runs; later session changes still suspend.
                 state["session_id"] = session
                 state["resume_launch"] = "bound"
             else:
-                if event == "SessionStart" and source in ("clear", "resume"):
+                if event == "SessionStart" and source in ("clear", *RESUMED_SOURCES):
                     state["fault"] = ("Native session changed; exit and start a managed run for this "
                                       "conversation again (Claude: claude --resume).")
                 return {}, False
@@ -455,6 +458,14 @@ def initial_args(provider, extra):
         if key in values and not equals:
             rest += extra[i:i + 2]
             i += 2
+            continue
+        if arg.startswith("-r") and len(arg) > 2 and arg[2] not in "-=":
+            # The native CLI also reads an attached short value: -r<ID>.
+            if chosen:
+                raise app.UserError("Give one of --resume or --continue.")
+            chosen = True
+            resume.append(arg)
+            i += 1
             continue
         if key in ("--resume", "-r", "--continue", "-c", "--fork-session"):
             if key != "--fork-session":

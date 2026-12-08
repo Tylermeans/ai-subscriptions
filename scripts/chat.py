@@ -53,6 +53,29 @@ def source_is_active(conversation):
         return True
 
 
+def worker_gone(conversation):
+    """True once the recorded worker's own process group has exited.
+
+    The worker is started as a session leader, so its pid is its group id. A
+    crashed console or a restart leaves worker_stopped false; re-check the group
+    instead of blocking forever. Anything unclear keeps the conversation blocked.
+    """
+    data = conversation.read()
+    if data.get("worker_stopped") is not False:
+        return True
+    pid = data.get("worker_pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        conversation.update(worker_stopped=True)
+        return True
+    except OSError:
+        return False
+    return False
+
+
 class Console:
     def __init__(self, store, conversation, preferred=None, output=print):
         self.store, self.conversation, self.output = store, conversation, output
@@ -65,7 +88,7 @@ class Console:
         self.stopping = threading.Event()
         self.attempted = set()
         self.accounts = []
-        self.blocked = conversation.read().get("worker_stopped") is False
+        self.blocked = not worker_gone(conversation)
         self.menu = None
         self.choices = []
         self.approvals = {}
@@ -180,7 +203,7 @@ class Console:
         self.lease, self.conversation = lease, conversation
         self.preferred = conversation.read().get("preferred_account")
         self.explicit_account = self.preferred is not None
-        self.blocked = conversation.read().get("worker_stopped") is False
+        self.blocked = not worker_gone(conversation)
         self.attempted.clear()
         self.menu, self.choices, self.approvals = None, [], {}
         self.welcome(recent=False)
@@ -343,8 +366,9 @@ class Console:
         self.begin()
 
     def begin(self):
-        if self.blocked:
+        if self.blocked and not (self.worker is None and worker_gone(self.conversation)):
             raise app.UserError("The previous worker has not been confirmed stopped; the saved conversation is intact.")
+        self.blocked = False
         if source_is_active(self.conversation):
             raise app.UserError("The original native session is still open. Exit it first; its transcript is already saved here.")
         self.stopping.clear()
@@ -449,7 +473,9 @@ class Console:
             self.blocked = not value["safe"]
             if self.blocked:
                 self.say("Worker shutdown is unconfirmed; no replacement was started. Conversation saved.")
-            elif not self.exit_requested and (self.resume_requested or value["outcome"] == "limited"):
+            elif not self.exit_requested and (self.resume_requested or
+                                              (value["outcome"] == "limited" and not self.stopping.is_set())):
+                # A limit retries on another account, unless the person typed stop meanwhile.
                 if not self.resume_requested and value["outcome"] == "limited":
                     self.explicit_account = False
                 self.resume_requested = False

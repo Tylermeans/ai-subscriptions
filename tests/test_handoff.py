@@ -695,6 +695,7 @@ class HandoffTests(unittest.TestCase):
             ("--chrome", "--resume"): (["--chrome"], ["--resume"]),
             ("--resume", "abc", "--chrome"): (["--chrome"], ["--resume", "abc"]),
             ("-r", "abc"): ([], ["-r", "abc"]),
+            ("-rabc", "Fix bug"): (["Fix bug"], ["-rabc"]),
             ("--resume=abc", "Fix bug"): (["Fix bug"], ["--resume=abc"]),
             ("Fix bug", "--resume"): (["Fix bug"], ["--resume"]),
             ("--chrome", "-c"): (["--chrome"], ["-c"]),
@@ -710,7 +711,7 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual((rest, resume), expected)
                 options, _ = h.managed_args("claude", rest)
                 self.assertFalse(set(options) & {"--resume", "-r", "--continue", "-c", "--fork-session"})
-        for args in (["--resume", "--continue"], ["-c", "-r"], ["--fork-session"], ["--continue=x"]):
+        for args in (["--resume", "--continue"], ["-c", "-r"], ["-rabc", "-c"], ["--fork-session"], ["--continue=x"]):
             with self.subTest(args=args), self.assertRaises(app.UserError):
                 h.initial_args("claude", args)
         # Codex resume is a native subcommand; managed mode still rejects it.
@@ -720,7 +721,9 @@ class HandoffTests(unittest.TestCase):
 
     def resumed_run(self):
         run = h.Run.create(self.store, "claude", self.cwd)
-        attempt = run.begin(self.profile("claude1", "claude"), resumed=True)
+        profile = self.store.profile("claude", "claude1") if "claude/claude1" in self.store.config()["profiles"] \
+            else self.profile("claude1", "claude")
+        attempt = run.begin(profile, resumed=True)
         def event(name, session, **extra):
             return h.hook_event(run, {"hook_event_name": name, "session_id": session, "cwd": str(self.cwd),
                                       "permission_mode": "default", **extra}, attempt)
@@ -735,6 +738,20 @@ class HandoffTests(unittest.TestCase):
         event("SessionStart", "other-session", source="resume")
         self.assertEqual(run.read()["session_id"], "old-session")
         self.assertIn("claude --resume", run.read()["fault"])
+
+    def test_forked_resume_binds_the_new_fork_session(self):
+        run, event = self.resumed_run()
+        event("SessionStart", "fork-session", source="fork")
+        state = run.read()
+        self.assertEqual((state["session_id"], state["status"], state["fault"]), ("fork-session", "monitoring", None))
+        # The picker path: a fresh session first, then the forked pick.
+        run, event = self.resumed_run()
+        event("SessionStart", "picker-session", source="startup")
+        event("SessionStart", "fork-session", source="fork")
+        self.assertEqual((run.read()["session_id"], run.read()["fault"]), ("fork-session", None))
+        event("SessionStart", "another-fork", source="fork")
+        self.assertEqual(run.read()["session_id"], "fork-session")
+        self.assertIsNotNone(run.read()["fault"])
 
     def test_resume_picker_follows_one_pick_before_any_work(self):
         run, event = self.resumed_run()
@@ -877,7 +894,7 @@ class HandoffTests(unittest.TestCase):
         self.exercise_supervisor()
 
     def test_supervisor_resumes_claude_once_and_hands_off_without_resume(self):
-        for resume in (["--resume", "old-session"], ["--resume"]):
+        for resume in (["--resume", "old-session"], ["--resume"], ["--resume", "old-session", "--fork-session"]):
             with self.subTest(resume=resume):
                 self.tmp = tempfile.TemporaryDirectory()
                 self.addCleanup(self.tmp.cleanup)
@@ -997,7 +1014,7 @@ if os.environ["AI_SUB_PROFILE"].endswith("/one"):
         # Resume flags come last, so a bare --resume cannot swallow the prompt.
         assert sys.argv[-len(RESUME_ARGS):] == RESUME_ARGS, sys.argv
         assert sys.argv[-len(RESUME_ARGS) - 1] == "Fix bug without deploying", sys.argv
-        hook("SessionStart", source="resume")
+        hook("SessionStart", source="fork" if "--fork-session" in RESUME_ARGS else "resume")
     else:
         hook("SessionStart")
     deadline = time.time() + 8

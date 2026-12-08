@@ -320,6 +320,51 @@ raise SystemExit(ai_sub.main([]))
         begin.assert_not_called()
         self.assertTrue(self.console.blocked)
 
+    def test_reopen_after_crash_unblocks_once_the_recorded_worker_group_is_gone(self):
+        gone = subprocess.Popen(["true"], start_new_session=True)
+        gone.wait()
+        self.conversation.update(worker_pid=gone.pid, worker_stopped=False)
+        console = chat.Console(self.store, self.conversation, "claude/one", self.output.append)
+        self.addCleanup(console.close)
+        self.assertFalse(console.blocked)
+        self.assertIs(self.conversation.read()["worker_stopped"], True)
+
+    def test_live_recorded_worker_blocks_until_its_group_exits(self):
+        live = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(lambda: live.poll() is None and (live.kill(), live.wait()))
+        self.conversation.update(worker_pid=live.pid, worker_stopped=False)
+        console = chat.Console(self.store, self.conversation, "claude/one", self.output.append)
+        self.addCleanup(console.close)
+        self.assertTrue(console.blocked)
+        with patch.object(chat, "source_is_active", return_value=False), \
+                patch.object(console, "run_worker") as run_worker:
+            with self.assertRaises(app.UserError):
+                console.begin()
+            live.kill()
+            live.wait()
+            console.begin()
+            console.worker.join(5)
+        run_worker.assert_called_once()
+        self.assertFalse(console.blocked)
+        # Unknown or missing worker records stay blocked rather than guessing.
+        for record in ({"worker_pid": None}, {"worker_pid": True}, {"worker_pid": 1}):
+            self.conversation.update(worker_stopped=False, **record)
+            self.assertFalse(chat.worker_gone(self.conversation))
+
+    def test_stop_during_limited_cleanup_does_not_start_another_account(self):
+        self.console.worker = object()
+        self.console.stop()
+        with patch.object(self.console, "begin") as begin:
+            self.console.handle_event("finished", {"safe": True, "outcome": "limited"})
+        begin.assert_not_called()
+        # A deliberate account switch still continues after its stop.
+        self.console.worker = object()
+        self.console.resume_requested = True
+        self.console.stop()
+        with patch.object(self.console, "begin") as begin:
+            self.console.handle_event("finished", {"safe": True, "outcome": "limited"})
+        begin.assert_called_once()
+
     def test_shutdown_closes_only_the_worker_owned_helper_group(self):
         adapter = providers.Transport(self.store, self.claude, self.conversation, lambda *_: None)
         adapter.start([sys.executable, "-c", "import subprocess,sys; "
