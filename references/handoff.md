@@ -53,10 +53,12 @@ the tool does not guess a standby account has reset.
 Before the first CLI launch, the same eligibility rules select a standby when
 the requested account's fresh usage has already reached its threshold. The
 original task prompt is sent once to the selected account, with no invented
-checkpoint. A last known full window with a future reset also prevents starting
-on that profile when subsequent readings are empty or stale. Startup can still
-select an independently verified standby with fresh, complete quota. If none
-qualifies, no CLI is started. The old reading never becomes fresh and cannot
+checkpoint. A last known full window with a future reset also prompts standby
+selection when subsequent readings are empty or stale. Startup uses cached
+standby readings, with identity verification, and makes no paid Claude probes.
+If none qualifies, the selected CLI still opens, including at a reported limit:
+remaining quota and local login/logout/history controls must stay accessible.
+The old reading never becomes fresh and cannot
 trigger a mid-session handoff. A newer valid reading or an account metadata
 rebind supersedes it.
 
@@ -139,7 +141,7 @@ the checkpoint, and asks only its own CLI child to terminate. The replacement
 starts only after that child has exited. A process that will not exit is never
 forcibly killed to make a handoff happen.
 
-The successor starts in the same absolute directory, with the checkpoint path
+The successor starts in the original absolute launch directory, with the checkpoint path
 and the original task prompts. Git root, branch, HEAD and short status are
 recorded after the outgoing process exits. Repo files, uncommitted edits and
 existing worktrees remain in place; no stash, reset, commit or branch creation
@@ -147,8 +149,18 @@ is performed. The agent reads the checkpoint and repo instructions and checks
 current files before continuing. Completed tasks and tasks awaiting the user
 start an idle CLI instead of automatically sending a continuation prompt.
 
+Shell directory changes and work in other repositories or isolated agent worktrees
+do not disable switching. Hooks are matched by managed attempt and native session
+ID, and tool/subagent completions are tracked regardless of their working directory.
+The checkpoint should include absolute paths for work outside the launch directory.
+An open run with the older `Session directory changed` fault recovers on its next
+hook or manual switch request. Previously missed completion events remain tracked
+until they arrive, or until Claude reports a normal main-session Stop with an empty
+native background-task and scheduled-wakeup registry. A rate-limit failure cannot
+clear those entries or substitute for a checkpoint.
+
 At most eight automatic handoffs occur per managed run. Profile changes,
-directory changes, unsupported permission-mode changes, missing hooks, active jobs, invalid
+unsupported permission-mode changes, missing hooks, active jobs, invalid
 checkpoints, stale data and failed identity verification suspend or cancel the
 handoff. A missing checkpoint gets at most one Stop-hook retry per user turn.
 An API failure or user interrupt alone is never evidence of a safe stopping
@@ -159,15 +171,27 @@ may be necessary; choose an earlier threshold for large tasks.
 
 Managed mode supports interactive terminal sessions, including a terminal
 inside VS Code. Start in an existing directory/worktree; the launcher deliberately
-rejects resume/fork, new-worktree, remote, background, print-only, custom settings,
-and native administrative subcommands in managed mode.
+rejects new-worktree, remote, background, print-only, custom settings, Codex
+resume/fork, and native administrative subcommands in managed mode.
+
+Claude can resume native history: `--resume` (picker), `--resume ID`, `-r ID`,
+`--continue`/`-c`, optionally with `--fork-session`. These open the first launch
+only and are never replayed. A resumed conversation lives in the profile that
+wrote it, so startup stays on that profile even at the handoff threshold, and a
+later handoff continues from a checkpoint on the next account as usual. The run
+binds to the resumed session; with the bare `--resume` picker it follows the one
+conversation picked before any prompt or tool runs. Changing conversations after
+that (`/resume` or `/clear` inside the session) still suspends handoff. Without
+`--permission-mode`, a resumed conversation keeps the mode Claude restores for it
+(managed mode adds no `manual` default); the mode its hooks report is carried to
+the next account, and an unsupported one suspends handoff.
 
 Allowed arguments:
 
 | Provider | Options |
 | --- | --- |
 | Codex | `--model`/`-m`, `--sandbox`/`-s` (`read-only` or `workspace-write`), `--ask-for-approval`/`-a`, `--search`, `--no-alt-screen`, `--no-daemon` |
-| Claude | `--model`, `--effort`, `--permission-mode` (`manual`/`default`, `plan`, `acceptEdits`, `auto`, `dontAsk`), `--chrome`, `--no-chrome`, `--verbose` |
+| Claude | `--model`, `--effort`, `--permission-mode` (`manual`/`default`, `plan`, `acceptEdits`, `auto`, `dontAsk`), `--chrome`, `--no-chrome`, `--verbose`; first launch only: `--resume`/`-r` [ID], `--continue`/`-c`, `--fork-session` |
 
 Without explicit permission options, managed Codex uses `workspace-write` and
 `on-request`; managed Claude uses `manual`. These explicit options are preserved

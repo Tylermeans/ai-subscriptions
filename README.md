@@ -1,4 +1,63 @@
-# AI subscription usage and handoffs
+# One console for your AI accounts
+
+Run `ai-sub` (or `ai-sub chat`) from your project to keep one local conversation
+across your signed-in Claude and Codex accounts. You do not choose a provider to
+start. Type `accounts`, then a number, account name, or email to select one. A
+native quota failure tries the next account automatically, in either direction.
+
+**Saving and switching no longer require the exhausted model to write a handoff.**
+The shared console records user messages, assistant messages, tool facts and
+approval decisions as they arrive. `save`, `stop`, `account` and `exit` are
+local commands and remain usable at 100% quota. A replacement reads the saved
+conversation and starts only after the outgoing worker has stopped. Unknown
+capacity can be attempted once per request; it is not labelled available, and
+there are no paid standby probes. Native tool approvals appear in this console;
+type `y` or `n` to answer. Slashes are optional. Plain `exit` and Ctrl-D save and
+exit even while work is running. Ctrl-C stops work. If a worker's shutdown
+can't be confirmed (a crash, or native tasks left running), the conversation
+waits: check nothing from it still runs, then type `unblock` (refused while its
+process group is alive). Account choices are never
+submitted as tasks; a sign-in failure on an explicitly selected account stays
+on that choice and explains how to sign in.
+
+```sh
+cd /path/to/project
+ai-sub
+# Inside the console: accounts, then a number; type your task; exit when done.
+# Later:
+ai-sub resume
+# Choose saved work by number. Recent work also appears when ai-sub opens.
+```
+
+To save an older native session that is already out of tokens, use a separate
+shell. Saving reads its local transcript and never calls a model:
+
+```sh
+ai-sub recover
+# Choose the old session by number. Exit its original CLI before continuing.
+```
+
+The console keeps private logs under `.state/conversations/`, with user-only
+permissions. A conversation lock prevents two consoles from writing the same
+task. Imported sessions cannot start a new worker while the original managed
+session is still open. Saved events are observations, not a claim that unfinished
+operations completed: the next agent is told to inspect current files before
+retrying anything. The event log transfers conversation context, not hidden
+model state or provider-specific permissions. Long histories use an explicitly
+marked excerpt and retain the complete local log for reading.
+
+The shared console currently uses foreground terminal work with native tools
+and local approval prompts. Scheduled wakeups and explicitly backgrounded Claude
+tool calls are declined so they cannot be lost when an account changes. Existing
+provider-specific `claude`, `codex` and `ai-sub run` sessions keep the older native
+UI and cooperative handoff behavior documented below; they are not silently
+converted into shared-console sessions.
+
+Native `claude` and `codex` commands still open when no verified backup account
+is ready. Reaching the handoff threshold does not prevent launch. Startup uses
+cached standby readings and does not wait on a paid Claude quota probe.
+
+## Native CLI usage and handoffs
 
 See your Codex and Claude Code subscription usage in **the bottom-right status
 bar of VS Code**, click through to an account usage chart, and optionally hand
@@ -35,6 +94,7 @@ Swap `claude` for `codex` in any of these. `ai-sub --help` lists every command.
 | Turn automatic handoffs on or off | `ai-sub auto on claude` / `ai-sub auto off claude` |
 | See the handoff policy and managed sessions | `ai-sub auto status`, `ai-sub sessions` |
 | Add an account | `ai-sub add claude NAME --email ADDRESS`, then `ai-sub login claude NAME` |
+| Start Claude or Codex | `claude`, or `ai-sub claude` (same thing). If the account is signed out or on the wrong email, sign-in starts first |
 | Check an account's sign-in | `ai-sub verify claude NAME` |
 | Which account has the most room | `ai-sub recommend claude` |
 | Usage over the last week | `ai-sub history --days 7` |
@@ -84,7 +144,6 @@ ai-sub. You do not need to type `ai-sub run` or source a file in each new termin
 Already-open shells need the one-time `source ./native.zsh` above, or you can
 close them and open new terminals. Keep the checkout in the same location.
 
-| Start Claude or Codex | `claude`, or `ai-sub claude` (same thing). If the account is signed out or on the wrong email, sign-in starts first |
 For zsh, the installer adds a marked block to `~/.zshrc` (respecting `ZDOTDIR`).
 For bash, it uses `~/.bashrc` and the active login profile. Existing content and
 symlinks are preserved; changed files get a private `.ai-sub-backup-*` backup.
@@ -219,10 +278,13 @@ commands also work in VS Code's integrated terminal:
 | Codex with the default profile | `ai-sub run codex` |
 | Codex with the `personal` profile | `ai-sub run codex personal` |
 | Claude with Chrome integration | `ai-sub run claude work -- --chrome` |
+| Resume an earlier Claude conversation | `claude --resume` (picker), `claude --resume ID` or `claude --continue`; add `--chrome` as needed |
 | Start with an initial task | `ai-sub run claude work -- "Fix the failing inventory test; do not deploy."` |
 
 Pass native CLI options or an initial task after `--`. Use an existing worktree;
-managed mode does not create a new one or resume native session history.
+managed mode does not create a new one. Claude's `--resume` and `--continue`
+reopen native history on the profile that holds it; a later handoff continues
+from a checkpoint.
 See [supported managed arguments](references/handoff.md#supported-launch-modes).
 
 In Codex, `$ai-subscriptions` invokes the shared skill. As with Claude, automatic
@@ -272,8 +334,9 @@ These are shell functions invoking the installed official CLIs. They do not
 replace binaries or hot-swap credentials inside a running CLI. Automatic moves
 still require fresh standby quota and a safe checkpoint; a replacement CLI
 continues in the same worktree with task notes, not full native chat history.
-Native resume/fork and other unsupported managed options produce a visible
-error rather than silently disabling supervision.
+Claude `--resume`/`--continue` work in managed mode. Codex resume/fork and other
+unsupported managed options produce a visible error rather than silently
+disabling supervision.
 
 Interactive `claude login` (an ai-sub alias for `claude auth login`) and
 `claude auth login` run the official subscription login for the selected profile,
@@ -356,8 +419,10 @@ active CLI running.
 
 Before starting a new managed session, ai-sub checks the selected account's
 quota. If fresh usage is already at the threshold, it selects a verified standby
-with fresh capacity **before launching a CLI**. If none qualifies, it explains
-the problem and stops. An empty or stale reading does not erase an earlier full
+with fresh capacity **before launching a CLI**. If none qualifies, it opens the
+selected account; the threshold is not a launch restriction. Local login/logout
+and history remain accessible even when the last reading reported a limit.
+Startup does not make paid Claude standby probes. An empty or stale reading does not erase an earlier full
 window whose recorded reset is still in the future. This startup check does not
 need a checkpoint because the new task has not begun.
 
@@ -439,6 +504,13 @@ Claude Code mod from `claude-plugin/ai-sub-accounts`:
 A manual switch needs no usage threshold, but the target must be a different,
 verified account that is not blocked or exhausted. Sessions started before this
 version keep their old supervisor; restart them to get the picker.
+
+Working in another directory or an agent worktree does not disable switching.
+The replacement starts in the session's original launch directory; handoff notes
+carry the paths for work elsewhere. The old `Session directory changed` fault
+recovers on the next lifecycle hook or `/account` switch request without a restart.
+If quota has already run out before a checkpoint was saved, recovery still needs
+the [rate-limit recovery steps](#automatic-handoffs).
 
 ## Codex → Claude fallback
 
@@ -554,7 +626,7 @@ may contain confidential project context; do not put secrets in them.
 | Claude keeps retrying a weekly limit | Cancel the retry, exit to your shell, then launch an available profile explicitly. A failed turn cannot create the task checkpoint needed for a safe mid-session handoff. |
 | Auto is on but no switch occurs | Check `ai-sub sessions` and `ai-sub status`. A fresh eligible standby, trusted hooks and a safe checkpoint are all required. |
 | Only a weekly window appears | The chart shows it accurately, but current standby selection also requires a short window. Missing is not zero. |
-| Native resume/worktree/print options are rejected | Use a supported interactive launch in an existing worktree, or disable automatic mode for native passthrough. |
+| Codex resume, worktree or print options are rejected | Use a supported interactive launch in an existing worktree, or disable automatic mode for native passthrough. |
 
 ## Update, validate and remove
 

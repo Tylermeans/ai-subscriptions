@@ -1,12 +1,54 @@
 ---
 name: ai-subscriptions
-description: Switch Codex and Claude Code subscription profiles, track short-window and weekly usage, enable cooperative mid-session handoffs including an explicit Codex-to-Claude fallback, and guide Chrome sign-in and email reauthentication. Use for subscription account switching, quota checks, task continuity between accounts or providers, or subscription login; not API-key billing.
+description: Run one local conversation across Codex and Claude subscription accounts, recover exhausted sessions without a model call, manage profiles and usage, and guide subscription sign-in. Use for subscription account switching, quota checks, task continuity, or subscription login; not API-key billing.
 ---
 
 Use the bundled terminal command `ai-sub`. If it is not on PATH, run
 `python3 scripts/ai_sub.py` relative to this skill's resolved directory. The same
 installation serves both Codex and Claude Code; its state lives in `.state/`
 beside this file unless `AI_SUB_HOME` overrides it.
+
+## One console across providers
+
+For a shared conversation with automatic account changes, run `ai-sub` or
+`ai-sub chat` in the user's project. The local console owns the event log and
+controls; it does not ask an exhausted model to produce a checkpoint. Both
+Claude → Codex and Codex → Claude are supported here. Type `accounts`, then a
+number, account name, or email. Slashes are optional: plain `exit`, `stop`, and
+`save` work without model quota, even while a task is running. Account choices
+never become model prompts. Explicit choices do not silently fall through to a
+different provider on a sign-in error. Type `y` or `n` for tool permissions;
+answer native questions directly. Ctrl-C stops work and Ctrl-D saves and exits.
+
+`ai-sub resume` opens a numbered picker; `ai-sub resume last` reopens the latest
+conversation for the current project. Recent work also appears on startup.
+`ai-sub chats` lists saved conversations; IDs and `chat --resume ID` still work.
+When an older managed native session is already exhausted, `ai-sub recover`
+offers a numbered picker. The older `ai-sub save RUN_ID` command also
+reads its transcript locally, retains tool observations and original prompts,
+and prints a shared-console resume command. This needs no model call or login
+refresh. Exit the original native session before resuming work in the saved copy.
+Check the recovered-record count; do not claim complete history when no native
+transcript was found. Saving does not stop the original session or undo files.
+
+The console tries each eligible profile at most once per user request, verifies
+native sign-in, and can attempt unknown capacity without calling it available.
+It never makes paid standby probes. On a quota failure it saves local state,
+stops its own worker and native helpers, and only then starts a replacement.
+Foreground work is supported; explicitly backgrounded Claude tools and scheduled
+wakeups are declined. Long histories retain the full log with a marked prompt
+excerpt. Native settings and approvals remain provider-specific.
+
+The older `ai-sub run PROVIDER`, shell wrappers and Claude `/account` mod still
+use the cooperative handoff workflow below. Do not describe their limitations
+as limitations of the shared console, or imply a running native CLI was converted
+just because a shared-console conversation was created.
+
+Native startup can use a freshly verified standby, but missing or stale standby
+quota must not block opening the selected CLI. It starts the selected account
+so remaining capacity and local account controls are accessible. Startup does
+not make paid Claude standby probes. Mid-session native handoffs still require
+their verified capacity and checkpoint checks.
 
 ## Account and session workflow
 
@@ -93,7 +135,9 @@ Read [references/handoff.md](references/handoff.md) for setup and supported mode
 
 New managed launches check capacity before starting a CLI and choose a verified,
 fresh standby when the selected account is already at its threshold or was last
-seen full before a still-future reset. An empty or stale update never clears known
+seen full before a still-future reset. If no standby qualifies, open the selected
+CLI; do not block access to its remaining quota or local account controls.
+An empty or stale update never clears known
 exhaustion or becomes fresh evidence for a mid-session handoff. Do not tell a user that
 an exhausted active session has switched just because another managed run is
 healthy: match the run's profile, directory, faults and checkpoint state.

@@ -21,6 +21,10 @@ import ai_sub as app
 MAX_SWITCHES = 8
 LEASE_SECONDS = 20
 CLAUDE_MODES = {"manual", "default", "plan", "acceptEdits", "auto", "dontAsk"}
+# SessionStart sources for a reopened conversation: --resume/--continue keep its
+# session id; --fork-session starts a new id (checked against Claude Code).
+RESUMED_SOURCES = ("resume", "fork")
+LEGACY_DIRECTORY_FAULT = "Session directory changed; automatic handoff suspended."
 CHECKPOINT_REQUEST = '''AI-SUB HANDOFF REQUEST: Pause this task at a safe boundary for an account change.
 Finish or wait for all running commands, subagents, background jobs, and scheduled wakeups.
 Do not start new implementation work. Do not commit, stash, reset, or undo changes for this handoff.
@@ -32,7 +36,8 @@ End your response with a fenced block labelled ai-sub-handoff containing a JSON 
 "blockers":["unresolved questions or approvals"],"background_jobs":[],
 "notes":["facts, findings and answers from this conversation the next agent should know"],
 "task_complete":false,"waiting_for_user":false}
-Include enough context for a fresh agent in this exact worktree. Never include passwords, tokens,
+Include enough context for a fresh agent in this exact worktree, with absolute paths for work
+in other directories or worktrees. Never include passwords, tokens,
 email codes, or secrets. Report active jobs in background_jobs until they have finished; do not
 claim they are finished just to switch. Set task_complete or waiting_for_user accurately.
 No shell command or file write is required to submit the checkpoint; the Stop hook saves the block.'''
@@ -157,6 +162,7 @@ def request_switch(store, target_key=None, cancel=False):
     with run.edit() as data:
         if data.get("attempt") != attempt or not data.get("active") or data["status"] == "switching":
             raise app.UserError("An account handoff is already in progress.")
+        recover_directory_fault(data)
         if data.get("fault"):
             raise app.UserError(f'Switching is suspended in this session: {data["fault"]}')
         if not data.get("session_id"):
@@ -201,7 +207,7 @@ class Run:
             if state.get("attempt") == attempt and state.get("active") and state["status"] != "switching":
                 state.update(updates)
 
-    def begin(self, profile, prompt=None, hooks_ok=True, options=None, settings=None):
+    def begin(self, profile, prompt=None, hooks_ok=True, options=None, settings=None, resumed=False):
         with self.edit() as state:
             state.update(provider=profile["provider"], profile=app.profile_key(profile), fingerprint=fingerprint(profile),
                 attempt=uuid.uuid4().hex, active=True, status="waiting for hooks", session_id=None,
@@ -210,6 +216,7 @@ class Run:
                 checkpoint=None,
                 stop_requests=0, skip_prompt=prompt, hooks_seen=[], permission_mode=None,
                 initial_permission_mode=None,
+                directory_recovery=None, resume_launch="pending" if resumed else None,
                 launch_options=options if options is not None else managed_args(profile["provider"], [])[0],
                 launch_settings=settings or {}, monitor_error=None, fallback_error=None, recovery_note=None)
         return state["attempt"]
@@ -249,24 +256,11 @@ def checkpoint_from(text):
         return None
 
 
-def same_worktree(path, root):
-    """The run directory, or a subdirectory of it inside the same Git worktree (or none)."""
-    path, root = Path(path).resolve(), Path(root)
-    if path == root:
-        return True
-    if root not in path.parents:
-        return False
-    tops = []
-    for folder in (path, root):
-        try:
-            proc = subprocess.run(["git", "--no-optional-locks", "rev-parse", "--show-toplevel"],
-                                  cwd=folder, capture_output=True, text=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if proc.returncode and "not a git repository" not in proc.stderr:
-            return False
-        tops.append(None if proc.returncode else proc.stdout.strip())
-    return tops[0] == tops[1]
+def recover_directory_fault(state):
+    """Upgrade an open run without dropping work whose completion hooks were lost."""
+    if state.get("fault") == LEGACY_DIRECTORY_FAULT:
+        state.update(fault=None, ready_until=0, checkpoint=None,
+                     directory_recovery={"tools": list(state["tools"]), "agents": list(state["agents"])})
 
 
 def hook_event(run, payload, attempt):
@@ -279,17 +273,33 @@ def hook_event(run, payload, attempt):
         if not isinstance(session, str) or not session:
             state["fault"] = "Lifecycle hook omitted its session identifier."
             return {}, False
+        source = payload.get("source")
         if not state.get("session_id"):
-            if event != "SessionStart" or payload.get("source") not in ("startup", None):
+            sources = ("startup", None, *RESUMED_SOURCES) if state.get("resume_launch") else ("startup", None)
+            if event != "SessionStart" or source not in sources:
                 return {}, False
             state["session_id"] = session
+            if source in RESUMED_SOURCES:
+                state["resume_launch"] = "bound"
         if session != state["session_id"]:
-            if event == "SessionStart" and payload.get("source") in ("clear", "resume"):
-                state["fault"] = "Native session changed; restart a managed run for this conversation."
-            return {}, False
-        if not payload.get("cwd") or not same_worktree(payload["cwd"], state["cwd"]):
-            state["fault"] = "Session directory changed; automatic handoff suspended."
-            return {}, False
+            if event == "SessionStart" and source in RESUMED_SOURCES and state.get("resume_launch") == "pending":
+                # A bare --resume can open a fresh session before the person picks
+                # a conversation in the native picker. Follow that one pick, before
+                # any prompt or tool runs; later session changes still suspend.
+                state["session_id"] = session
+                state["resume_launch"] = "bound"
+            else:
+                if event == "SessionStart" and source in ("clear", *RESUMED_SOURCES):
+                    state["fault"] = ("Native session changed; exit and start a managed run for this "
+                                      "conversation again (Claude: claude --resume).")
+                return {}, False
+        if event != "SessionStart" and state.get("resume_launch") == "pending":
+            state["resume_launch"] = "bound"
+        # Hook cwd is where this event ran, including shell cd and isolated
+        # subagents. It is not the managed session's identity. The attempt and
+        # session checks above bind events; cwd stays pinned to the launch directory.
+        # Never discard completion events just because work happened elsewhere.
+        recover_directory_fault(state)
         state["hooks_seen"] = sorted(set(state["hooks_seen"] + [event]))
         if payload.get("permission_mode"):
             mode = payload["permission_mode"]
@@ -370,10 +380,19 @@ def hook_event(run, payload, attempt):
                 state["recovery_note"] = ("Exit this CLI, then start ai-sub run with an available profile. "
                     "No task checkpoint was saved; existing repository edits remain in place.")
             # Never infer safety from a rate-limit error or user interruption.
-        elif event == "Stop" and state["pending"] and not state["fault"]:
+        elif event == "Stop" and not payload.get("agent_id") and state["pending"] and not state["fault"]:
             checkpoint = checkpoint_from(payload.get("last_assistant_message"))
             registry_clear = (state["provider"] != "claude" or
                               (payload.get("background_tasks") == [] and payload.get("session_crons") == []))
+            recovery = state.get("directory_recovery")
+            if recovery and state["provider"] == "claude" and registry_clear:
+                # The old directory gate skipped completion events. A main Stop
+                # with an available, empty native registry proves that those old
+                # foreground/background jobs have finished. Keep anything started
+                # after recovery; neither a rate-limit failure nor a prompt is proof.
+                state["tools"] = [t for t in state["tools"] if t not in recovery["tools"]]
+                state["agents"] = [a for a in state["agents"] if a not in recovery["agents"]]
+                state["directory_recovery"] = None
             if (checkpoint and not checkpoint["background_jobs"] and not state["tools"] and not state["agents"]
                     and registry_clear and not payload.get("background_tasks") and not payload.get("session_crons")):
                 state["checkpoint"] = checkpoint
@@ -419,8 +438,63 @@ def preflight(store, profile, cwd):
         return False
 
 
-def managed_args(provider, extra):
-    """Keep replayable settings; a prompt is sent once, never replayed on the next account."""
+def initial_args(provider, extra):
+    """Split native resume flags from the rest: they open the first launch only.
+
+    A resumed conversation lives in the profile that wrote it, so these flags are
+    never replayed on another account; a handoff continues from its checkpoint.
+    """
+    if provider != "claude":
+        return list(extra), []
+    values = {"--model", "--effort", "--permission-mode"}
+    rest, resume, chosen = [], [], False
+    i = 0
+    while i < len(extra):
+        arg = extra[i]
+        key, equals, _ = arg.partition("=")
+        if arg == "--":
+            rest += extra[i:]
+            break
+        if key in values and not equals:
+            rest += extra[i:i + 2]
+            i += 2
+            continue
+        if arg.startswith("-r") and len(arg) > 2:
+            # The native CLI also reads an attached short value: -r<ID>.
+            if chosen:
+                raise app.UserError("Give one of --resume or --continue.")
+            chosen = True
+            resume.append(arg)
+            i += 1
+            continue
+        if key in ("--resume", "-r", "--continue", "-c", "--fork-session"):
+            if key != "--fork-session":
+                if chosen:
+                    raise app.UserError("Give one of --resume or --continue.")
+                chosen = True
+            if equals and key != "--resume":
+                raise app.UserError(f"{key} does not take a value here.")
+            resume.append(arg)
+            # Like the native CLI: a bare --resume takes the next word as its
+            # session ID or search term; without one it opens the picker.
+            if key in ("--resume", "-r") and not equals and i + 1 < len(extra) \
+                    and (not extra[i + 1].startswith("-") or extra[i + 1] == "-"):
+                i += 1
+                resume.append(extra[i])
+        else:
+            rest.append(arg)
+        i += 1
+    if resume and not chosen:
+        raise app.UserError("--fork-session needs --resume or --continue.")
+    return rest, resume
+
+
+def managed_args(provider, extra, default_mode=True):
+    """Keep replayable settings; a prompt is sent once, never replayed on the next account.
+
+    default_mode=False leaves out Claude's default --permission-mode: a resumed
+    conversation then keeps the mode Claude restores, which hooks report.
+    """
     values = ({"-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval"} if provider == "codex"
               else {"--model", "--effort", "--permission-mode"})
     flags = ({"--search", "--no-alt-screen", "--no-daemon"} if provider == "codex"
@@ -459,7 +533,7 @@ def managed_args(provider, extra):
             options += ["--sandbox", "workspace-write"]
         if not any(k in options for k in ("-a", "--ask-for-approval")):
             options += ["--ask-for-approval", "on-request"]
-    elif "--permission-mode" not in options:
+    elif "--permission-mode" not in options and default_mode:
         options += ["--permission-mode", "manual"]
     return options, prompt
 
@@ -467,7 +541,11 @@ def managed_args(provider, extra):
 def replacement_launch(state, target):
     """Use native target options; Codex model/approval flags must never reach Claude."""
     if state["provider"] == target["provider"]:
-        return {"provider": target["provider"], "options": state["launch_options"],
+        options = list(state["launch_options"])
+        if target["provider"] == "claude" and "--permission-mode" not in options:
+            # A resume start leaves the mode to Claude; a replacement always names one.
+            options += ["--permission-mode", "manual"]
+        return {"provider": target["provider"], "options": options,
                 "settings": state.get("launch_settings", {})}
     if (state["provider"], target["provider"]) != ("codex", "claude"):
         raise app.UserError("Only Codex to Claude cross-provider handoffs are supported.")
@@ -488,7 +566,7 @@ def replacement_launch(state, target):
         "permissions": {"ask": ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch"]}}}
 
 
-def standby_profiles(store, current, rule, state):
+def standby_profiles(store, current, rule, state, refresh=True):
     """Shared eligibility for startup routing and cooperative mid-session moves."""
     candidates = []
     available = app.chosen_profiles(store, current["provider"])
@@ -506,7 +584,10 @@ def standby_profiles(store, current, rule, state):
         if candidate["provider"] == "claude" and full_until_reset(store, candidate, rule["threshold"]):
             continue  # Reading this standby costs a request and cannot qualify it before its reset.
         try:
-            app.refresh(store, candidate, standby=True)
+            if refresh:
+                app.refresh(store, candidate, standby=True)
+            elif not eligible(store, current, candidate, rule["threshold"]):
+                continue
             # Verify identity before treating a profile as spare subscription capacity.
             app.identity(store, candidate)
             candidate = store.profile(candidate["provider"], candidate["name"])
@@ -543,8 +624,8 @@ def last_known_exhausted(store, profile):
                for w in json.loads(row[1]))
 
 
-def initial_profile(store, profile, options):
-    """Choose capacity before starting any agent; there is no task to checkpoint yet."""
+def initial_profile(store, profile, options, route=True):
+    """Prefer a verified standby, but quota monitoring must never lock the CLI shut."""
     app.identity(store, profile)
     profile = store.profile(profile["provider"], profile["name"])
     app.refresh(store, profile)
@@ -556,14 +637,23 @@ def initial_profile(store, profile, options):
     known_full = last_known_exhausted(store, profile)
     if not needs_switch(sample, rule["threshold"]) and not known_full:
         return profile, launch, None
+    if not route:
+        # A resumed conversation exists only in this profile's history.
+        print(f"ai-sub: Resuming on {app.profile_key(profile)}, which holds that conversation, although it "
+              "is at the handoff threshold. A later handoff continues from a checkpoint.",
+              file=sys.stderr, flush=True)
+        return profile, launch, None
     state = {"provider": profile["provider"], "launch_options": options, "launch_settings": {}}
-    candidates, error = standby_profiles(store, profile, rule, state)
+    # Opening a CLI must not wait on paid standby probes. Monitoring can refresh
+    # quota after startup; cached capacity is sufficient for an optional route.
+    candidates, error = standby_profiles(store, profile, rule, state, refresh=False)
     if not candidates:
-        reason = f" {error}" if error else ""
-        condition = ("was last seen exhausted" if known_full else "is at the handoff threshold")
-        raise app.UserError(f"{app.profile_key(profile)} {condition} and has no verified standby "
-                            f"with complete quota less than five minutes old. No CLI started.{reason} "
-                            "Use ai-sub status to inspect capacity or choose another profile explicitly.")
+        # A threshold is an early handoff preference, not a provider limit. Even
+        # at a reported limit the native UI must open for local login/logout,
+        # history and recovery. Do not guess that stale standby data is capacity.
+        note = " Its last usage report showed a limit; local account controls still work." if known_full else ""
+        print(f"ai-sub: Starting {app.profile_key(profile)}. No ready backup account.{note}", file=sys.stderr, flush=True)
+        return profile, launch, None
     target = candidates[0]
     return target, replacement_launch(state, target), profile
 
@@ -715,8 +805,11 @@ def replacement_prompt(data, path):
 def supervise(store, profile, extra):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise app.UserError("Automatic handoff requires an interactive terminal. Use auto off for scripts.")
-    options, prompt = managed_args(profile["provider"], extra)
-    profile, launch, startup_source = initial_profile(store, profile, options)
+    extra, resume_with = initial_args(profile["provider"], extra)
+    # Claude restores a resumed conversation's permission mode unless one is passed.
+    options, prompt = managed_args(profile["provider"], extra, default_mode=not resume_with)
+    requested_options = options
+    profile, launch, startup_source = initial_profile(store, profile, options, route=not resume_with)
     options, settings = launch["options"], launch["settings"]
     cwd = Path.cwd().resolve()
     run = Run.create(store, profile["provider"], cwd, prompt)
@@ -737,9 +830,22 @@ def supervise(store, profile, extra):
     try:
         while True:
             profile = store.profile(profile["provider"], profile["name"])
-            app.identity(store, profile)
+            route_lost = False
+            try:
+                app.identity(store, profile)
+            except (app.UserError, OSError, subprocess.SubprocessError) as exc:
+                if startup_source:
+                    route_lost = True  # The optional startup target could not be verified.
+                elif expected_target:
+                    # A replacement after a real handoff. A plain UserError, never
+                    # LoginNeeded: the shell wrapper's sign-in retry would rerun the
+                    # original arguments (prompt, --resume) instead of the checkpoint.
+                    raise app.UserError(f"{app.clean_text(str(exc))} No new CLI started; checkpoint retained: "
+                                        f"{run.read().get('handoff_path')}") from None
+                else:
+                    raise
             profile = store.profile(profile["provider"], profile["name"])
-            hooks_ok = preflight(store, profile, cwd)
+            hooks_ok = not route_lost and preflight(store, profile, cwd)
             if expected_target:
                 # Native login checks and outgoing shutdown take time. Recheck the
                 # target after them, before any replacement process can run.
@@ -748,24 +854,38 @@ def supervise(store, profile, extra):
                 source_key = app.profile_key(startup_source) if startup_source else handoff["from_profile"]
                 outgoing = store.profile(*source_key.split("/", 1))
                 rule = policy(store, outgoing["provider"])
-                if profile["provider"] == "claude":
+                if profile["provider"] == "claude" and not startup_source:
                     # Waiting for the checkpoint can outlast a standby reading; renew it if needed.
                     app.refresh(store, profile, standby=True)
-                if (fingerprint(profile) != expected_target
+                if (route_lost or fingerprint(profile) != expected_target
                         or not (manual_eligible(store, outgoing, profile) if handoff.get("manual") else
                                 rule["enabled"] and eligible(store, outgoing, profile, rule["threshold"]))):
+                    if startup_source:
+                        # The startup route was optional: no task has begun, so open the
+                        # selected account with its own options rather than nothing.
+                        print(f"ai-sub: {app.profile_key(profile)} no longer qualifies; starting "
+                              f"{app.profile_key(startup_source)} instead.", file=sys.stderr, flush=True)
+                        profile, options, settings = startup_source, requested_options, {}
+                        startup_source = expected_target = None
+                        with run.edit() as state:
+                            state.pop("startup_route", None)
+                        continue
                     raise app.UserError("Replacement no longer qualifies; no new CLI started. "
                                         + ("Checkpoint retained: " + state["handoff_path"]
                                            if state.get("handoff_path") else "Check ai-sub status and try again."))
-            attempt = run.begin(profile, prompt, hooks_ok, options, settings)
+            attempt = run.begin(profile, prompt, hooks_ok, options, settings, resumed=bool(resume_with))
             if not hooks_ok:
                 print("ai-sub: automatic handoff is suspended until all hooks are trusted. "
                       "Review /hooks, then exit and restart this managed run.", file=sys.stderr, flush=True)
-            command, env = app.session_command(store, profile, options + ([prompt] if prompt else []),
+            # Resume flags go last: a bare --resume would take a following prompt as its value.
+            command, env = app.session_command(store, profile, options + ([prompt] if prompt else []) + resume_with,
                                                hooks=hooks_for(profile["provider"]), handoff_settings=settings)
+            resume_with = []  # Replacements on any account continue from the checkpoint instead.
             env.update(AI_SUB_RUN_DIR=str(run.directory), AI_SUB_RUN_ATTEMPT=attempt)
             print(f"Starting {app.profile_key(profile)} in {cwd}", file=sys.stderr, flush=True)
             child = subprocess.Popen(command, cwd=cwd, env=env)
+            with run.edit() as state:
+                state["child_pid"] = child.pid
             stopped = threading.Event()
             worker = threading.Thread(target=monitor, args=(store, run, profile, stopped, attempt), daemon=True)
             worker.start()
