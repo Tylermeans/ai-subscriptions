@@ -634,6 +634,11 @@ def login(store, profile, extra=()):
             raise UserError("Login did not complete. Existing sessions were not logged out.")
         account = identity(store, profile)
         print(f'Verified {clean_text(account.get("email") or "subscription account")}.')
+        if provider == "claude":
+            from signins import report
+            outcome = report(store)
+            if not outcome.startswith("not configured"):
+                print(f"Sign-in end dates {outcome}.")
     finally:
         pending.unlink(missing_ok=True)
 
@@ -724,6 +729,7 @@ COMMAND_HELP = {
     "watch": "Keep sampling usage in this terminal",
     "history": "Show recorded usage for recent days",
     "doctor": "Check that the CLIs and Chrome are installed and where state lives",
+    "signins": "List Claude sign-in end dates; report them to a monitoring server",
 }
 
 
@@ -796,6 +802,14 @@ def parser():
     s = sub.add_parser("statusline", help="Internal Claude quota collector (JSON on stdin)")
     s.add_argument("name")
     sub.add_parser("doctor", help=COMMAND_HELP["doctor"])
+    s = sub.add_parser("signins", help=COMMAND_HELP["signins"])
+    s.add_argument("mode", nargs="?", choices=("list", "report", "setup"), default="list")
+    s.add_argument("--json", action="store_true", help="For list: print the entries as JSON")
+    s.add_argument("--url", help="For setup: the monitoring server's https base URL")
+    s.add_argument("--keychain-service", help="For setup: Keychain item holding the machine token")
+    s.add_argument("--disable", action="store_true", help="For setup: stop reporting")
+    s.add_argument("--ignore", action="append", default=[], metavar="NAME", help="For setup: never report this Claude profile")
+    s.add_argument("--unignore", action="append", default=[], metavar="NAME", help="For setup: report this Claude profile again")
     return p
 
 
@@ -1010,6 +1024,15 @@ def main(argv=None):
         print("Codex live reads require network and access to its CLI home/Keychain.")
         print("Claude quota collection starts after a response in ai-sub run claude.")
         print("Email-code handling needs an authenticated inbox and browser/connector access; it is not a daemon feature.")
+    elif action == "signins":
+        import signins
+        if args.mode == "setup":
+            print(signins.setup(store, args.url, args.keychain_service, args.disable, args.ignore, args.unignore))
+        elif args.mode == "report":
+            print("Sign-in end dates: " + signins.report(store))
+        else:
+            entries = signins.collect(store)
+            print(json.dumps(entries, indent=2) if args.json else signins.describe(entries))
 
 
 if __name__ == "__main__":
