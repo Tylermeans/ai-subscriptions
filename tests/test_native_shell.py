@@ -116,6 +116,9 @@ class NativeShellTests(unittest.TestCase):
             native.launch("claude", ["--accounts", "tjm", "--print", "--append-system-prompt", "--stay", "task"])
             self.assertEqual(execute.call_args.args[1],
                              ["/native/provider", "--print", "--append-system-prompt", "--stay", "task"])
+            # A native command after the limit is still recognised as one.
+            native.launch("codex", ["--stay", "exec", "task"])
+            self.assertEqual(execute.call_args.args[1], ["/native/provider", "exec", "task"])
 
     def test_interactive_login_repairs_selected_profile_with_handoffs_on_or_off(self):
         for automatic in (False, True):

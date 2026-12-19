@@ -443,8 +443,12 @@ claude --accounts tjm,midwest "Weekly report"                # from the selected
   lets automatic handoffs move it only among the starting account and those
   named (repeat the option or separate names with commas).
 - The limit belongs to the session: it still applies after a handoff, also at
-  startup routing, and `ai-sub sessions` shows it. These options are ai-sub's
-  own and never reach the native CLI. An unknown name is an error.
+  startup routing, and `ai-sub sessions` shows it. Reopening the conversation
+  with `--resume` or `--continue` keeps it, unless that launch names its own.
+  Recovering the session into `ai-sub chat` keeps it for automatic selection.
+- Put the options right after the account name, before Claude's own options and
+  the task. They are ai-sub's own and never reach the native CLI; an unknown
+  account name is an error.
 - When no account in the limit has room, the session stays where it is
   (status: "no eligible standby") instead of moving to another account; it
   stops when that account's quota runs out.

@@ -263,6 +263,32 @@ def recover_directory_fault(state):
                      directory_recovery={"tools": list(state["tools"]), "agents": list(state["agents"])})
 
 
+def inherited_scope(run, session):
+    """The account limit (--stay / --accounts) of the newest earlier managed run of this native conversation, or None.
+
+    A conversation reopened with --resume or --continue starts a new run; without this its limit would be lost and
+    a later handoff could spend any account. Unreadable run files are skipped.
+    """
+    best = None
+    for path in run.directory.parent.glob("*/run.json"):
+        if path.parent == run.directory:
+            continue
+        other = app.read_json(path, {})
+        if (isinstance(other, dict) and other.get("session_id") == session
+                and isinstance(other.get("allowed_profiles"), list)
+                and (best is None or other.get("created", 0) > best.get("created", 0))):
+            best = other
+    return None if best is None else list(best["allowed_profiles"])
+
+
+def restore_scope(run, state, session):
+    """A resumed conversation keeps its earlier limit unless this launch named one itself."""
+    if not state.get("scope_explicit") and state.get("allowed_profiles") is None:
+        prior = inherited_scope(run, session)
+        if prior is not None:
+            state["allowed_profiles"] = prior
+
+
 def hook_event(run, payload, attempt):
     """Return (provider JSON output, hold Stop hook). Never save raw tool/credential payloads."""
     event = payload.get("hook_event_name")
@@ -281,6 +307,7 @@ def hook_event(run, payload, attempt):
             state["session_id"] = session
             if source in RESUMED_SOURCES:
                 state["resume_launch"] = "bound"
+                restore_scope(run, state, session)
         if session != state["session_id"]:
             if event == "SessionStart" and source in RESUMED_SOURCES and state.get("resume_launch") == "pending":
                 # A bare --resume can open a fresh session before the person picks
@@ -288,6 +315,7 @@ def hook_event(run, payload, attempt):
                 # any prompt or tool runs; later session changes still suspend.
                 state["session_id"] = session
                 state["resume_launch"] = "bound"
+                restore_scope(run, state, session)
             else:
                 if event == "SessionStart" and source in ("clear", *RESUMED_SOURCES):
                     state["fault"] = ("Native session changed; exit and start a managed run for this "
@@ -589,6 +617,14 @@ def managed_args(provider, extra, default_mode=True):
             options += [key, value]
         elif arg in flags:
             options.append(arg)
+        elif arg == "--":
+            # Everything after -- is the task's own text, even if it looks like an option: one quoted task.
+            literal = extra[i + 1:]
+            if len(literal) > 1 or (literal and prompt is not None):
+                raise app.UserError("Give one quoted task after --.")
+            if literal:
+                prompt = literal[0]
+            break
         elif not arg.startswith("-") and prompt is None and arg not in native_commands:
             prompt = arg
         else:
@@ -895,6 +931,7 @@ def supervise(store, profile, extra):
     with run.edit() as state:
         # Kept for the whole run, so it still applies after a handoff; a manual /account switch is not limited.
         state["allowed_profiles"] = allowed
+        state["scope_explicit"] = scope is not None
     if allowed is not None:
         print(f"ai-sub: automatic handoffs for this session: {scope_text(allowed)}.", file=sys.stderr, flush=True)
     print("Codex: review /hooks in each profile. Switching waits for trusted hooks and a safe checkpoint.", file=sys.stderr)

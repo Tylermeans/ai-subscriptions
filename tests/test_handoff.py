@@ -987,6 +987,38 @@ assert state.get('handoff_path') is None
             with self.assertRaises(app.UserError, msg=bad):
                 h.split_scope("claude", bad)
 
+    def test_a_resumed_conversation_keeps_its_earlier_limit(self):
+        with self.run.edit() as state:
+            state["allowed_profiles"] = ["codex/one"]  # this run's native session is main-session
+        reopened = h.Run.create(self.store, "codex", self.cwd)
+        attempt = reopened.begin(self.one, resumed=True)
+        with reopened.edit() as state:
+            state.update(allowed_profiles=None, scope_explicit=False)
+        h.hook_event(reopened, {"hook_event_name": "SessionStart", "session_id": "main-session", "source": "resume",
+                                "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        self.assertEqual(reopened.read()["allowed_profiles"], ["codex/one"])
+        # A limit given on the resuming launch itself wins; so does none for an unrelated conversation.
+        explicit = h.Run.create(self.store, "codex", self.cwd)
+        attempt = explicit.begin(self.one, resumed=True)
+        with explicit.edit() as state:
+            state.update(allowed_profiles=["codex/one", "codex/two"], scope_explicit=True)
+        h.hook_event(explicit, {"hook_event_name": "SessionStart", "session_id": "main-session", "source": "resume",
+                                "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        self.assertEqual(explicit.read()["allowed_profiles"], ["codex/one", "codex/two"])
+        other = h.Run.create(self.store, "codex", self.cwd)
+        attempt = other.begin(self.one, resumed=True)
+        with other.edit() as state:
+            state.update(allowed_profiles=None, scope_explicit=False)
+        h.hook_event(other, {"hook_event_name": "SessionStart", "session_id": "another-session", "source": "resume",
+                             "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        self.assertIsNone(other.read()["allowed_profiles"])
+
+    def test_managed_args_take_one_literal_task_after_the_separator(self):
+        rest, _ = h.split_scope("claude", ["--stay", "--", "--looks-like-an-option"])
+        self.assertEqual(h.managed_args("claude", rest), (["--permission-mode", "manual"], "--looks-like-an-option"))
+        with self.assertRaises(app.UserError):
+            h.managed_args("claude", ["--", "one", "two"])
+
     def test_allowed_profiles_always_include_the_start_and_refuse_unknown_names(self):
         self.assertIsNone(h.allowed_profiles(self.store, self.one, None))
         self.assertEqual(h.allowed_profiles(self.store, self.one, {"stay": True}), ["codex/one"])
