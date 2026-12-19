@@ -987,31 +987,88 @@ assert state.get('handoff_path') is None
             with self.assertRaises(app.UserError, msg=bad):
                 h.split_scope("claude", bad)
 
-    def test_a_resumed_conversation_keeps_its_earlier_limit(self):
+    def limited(self, allowed):
+        """Limit the fixture run and let a hook record it against its native session (main-session)."""
         with self.run.edit() as state:
-            state["allowed_profiles"] = ["codex/one"]  # this run's native session is main-session
-        reopened = h.Run.create(self.store, "codex", self.cwd)
-        attempt = reopened.begin(self.one, resumed=True)
-        with reopened.edit() as state:
-            state.update(allowed_profiles=None, scope_explicit=False)
-        h.hook_event(reopened, {"hook_event_name": "SessionStart", "session_id": "main-session", "source": "resume",
-                                "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
-        self.assertEqual(reopened.read()["allowed_profiles"], ["codex/one"])
-        # A limit given on the resuming launch itself wins; so does none for an unrelated conversation.
-        explicit = h.Run.create(self.store, "codex", self.cwd)
-        attempt = explicit.begin(self.one, resumed=True)
-        with explicit.edit() as state:
-            state.update(allowed_profiles=["codex/one", "codex/two"], scope_explicit=True)
-        h.hook_event(explicit, {"hook_event_name": "SessionStart", "session_id": "main-session", "source": "resume",
-                                "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
-        self.assertEqual(explicit.read()["allowed_profiles"], ["codex/one", "codex/two"])
-        other = h.Run.create(self.store, "codex", self.cwd)
-        attempt = other.begin(self.one, resumed=True)
-        with other.edit() as state:
-            state.update(allowed_profiles=None, scope_explicit=False)
-        h.hook_event(other, {"hook_event_name": "SessionStart", "session_id": "another-session", "source": "resume",
-                             "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
-        self.assertIsNone(other.read()["allowed_profiles"])
+            state.update(allowed_profiles=allowed, scope_explicit=True)
+        self.event("UserPromptSubmit")
+
+    def reopen(self, session, source="resume", parent=None, fork=False, explicit=None):
+        run = h.Run.create(self.store, "codex", self.cwd)
+        attempt = run.begin(self.one, resumed=True)
+        with run.edit() as state:
+            state.update(allowed_profiles=explicit, scope_explicit=explicit is not None,
+                         resume_parent=parent, resume_fork=fork)
+        h.hook_event(run, {"hook_event_name": "SessionStart", "session_id": session, "source": source,
+                           "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        return run, attempt
+
+    def test_a_resumed_conversation_keeps_its_earlier_limit(self):
+        self.limited(["codex/one"])
+        self.assertEqual(self.reopen("main-session")[0].read()["allowed_profiles"], ["codex/one"])
+        # A limit given on the resuming launch itself wins; an unrelated conversation has none.
+        self.assertEqual(self.reopen("main-session", explicit=["codex/one", "codex/two"])[0].read()["allowed_profiles"],
+                         ["codex/one", "codex/two"])
+        self.assertIsNone(self.reopen("another-session")[0].read()["allowed_profiles"])
+
+    def test_a_fork_takes_its_parents_limit_and_an_unknown_parent_fails_closed(self):
+        self.limited(["codex/one"])
+        forked, _ = self.reopen("fork-1", source="fork", parent="main-session", fork=True)
+        self.assertEqual(forked.read()["allowed_profiles"], ["codex/one"])
+        # Its own id is recorded too, so resuming the fork later keeps the limit.
+        self.assertEqual(self.reopen("fork-1")[0].read()["allowed_profiles"], ["codex/one"])
+        picked, _ = self.reopen("fork-2", source="fork", parent=None, fork=True)
+        self.assertEqual(picked.read()["allowed_profiles"], ["codex/one"])  # stays on its own account
+        self.assertIn("could not be confirmed", picked.read()["recovery_note"])
+
+    def test_resuming_the_outgoing_conversation_after_a_handoff_keeps_the_limit(self):
+        self.limited(["codex/one", "codex/two"])
+        attempt = self.run.begin(self.two)  # the replacement on two opens a new native session
+        h.hook_event(self.run, {"hook_event_name": "SessionStart", "session_id": "replacement-session",
+                                "source": "startup", "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        for session in ("main-session", "replacement-session"):
+            self.assertEqual(self.reopen(session)[0].read()["allowed_profiles"], ["codex/one", "codex/two"], session)
+
+    def test_an_unreadable_limit_record_keeps_a_resumed_session_on_its_account(self):
+        (self.store.home / h.SCOPE_INDEX).write_text("{not json")
+        run, _ = self.reopen("main-session")
+        self.assertEqual(run.read()["allowed_profiles"], ["codex/one"])
+
+    def test_no_handoff_is_queued_before_a_resume_picker_opens_the_conversation(self):
+        self.limited(["codex/one"])
+        run = h.Run.create(self.store, "codex", self.cwd)
+        attempt = run.begin(self.one, resumed=True)
+        with run.edit() as state:
+            state.update(allowed_profiles=None, scope_explicit=False, resume_parent=None, resume_fork=False)
+        # The picker's own temporary session starts first (source startup): the resume is still pending.
+        h.hook_event(run, {"hook_event_name": "SessionStart", "session_id": "picker-temp", "source": "startup",
+                           "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        with patch.object(app, "refresh"), patch.object(app, "identity"):
+            h.poll_quota(self.store, run, self.one, attempt)
+        self.assertIsNone(run.read()["pending"])
+        # A handoff queued anyway (an older supervisor) is withdrawn once the limited conversation opens.
+        with run.edit() as state:
+            state["pending"] = {"target": "codex/two", "fingerprint": h.fingerprint(self.two), "requested": time.time()}
+        h.hook_event(run, {"hook_event_name": "SessionStart", "session_id": "main-session", "source": "resume",
+                           "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        self.assertEqual(run.read()["allowed_profiles"], ["codex/one"])
+        self.assertIsNone(run.read()["pending"])
+
+    def test_claiming_a_handoff_rechecks_the_limit(self):
+        self.ready()
+        self.assertEqual(self.run.read()["pending"]["target"], "codex/two")
+        with self.run.edit() as state:
+            state["allowed_profiles"] = ["codex/one"]
+        with patch.object(app, "refresh"), patch.object(app, "identity"):
+            self.assertIsNone(h.claim_handoff(self.store, self.run))
+        self.assertIsNone(self.run.read()["pending"])
+
+    def test_resume_parent_reads_every_resume_spelling(self):
+        self.assertEqual(h.resume_parent(["--resume", "abc", "--fork-session"]), ("abc", True))
+        self.assertEqual(h.resume_parent(["-rabc"]), ("abc", False))
+        self.assertEqual(h.resume_parent(["--resume=abc"]), ("abc", False))
+        self.assertEqual(h.resume_parent(["--resume", "--fork-session"]), (None, True))
+        self.assertEqual(h.resume_parent(["--continue"]), (None, False))
 
     def test_managed_args_take_one_literal_task_after_the_separator(self):
         rest, _ = h.split_scope("claude", ["--stay", "--", "--looks-like-an-option"])
@@ -1080,6 +1137,32 @@ state = json.loads(run_json.read_text())
         self.assertEqual(result, 0)
         self.assertEqual(json.loads((self.cwd / "allowed.json").read_text()), ["claude/current", "claude/midwest"])
         self.assertIn("automatic handoffs for this session: only claude/current, claude/midwest", output.getvalue())
+
+    def test_a_task_that_looks_like_an_option_reaches_the_native_cli_as_the_task(self):
+        current = self.profile("current", "claude")
+        self.save(current, 10)
+        fake = self.cwd / "claude"
+        fake.write_text("#!" + sys.executable + "\n" + '''
+import json, os, pathlib, sys, time
+run_json = pathlib.Path(os.environ['AI_SUB_RUN_DIR']) / 'run.json'
+deadline = time.time() + 5
+while json.loads(run_json.read_text()).get('child_pid') != os.getpid() and time.time() < deadline:
+    time.sleep(.02)
+(pathlib.Path.cwd() / 'argv.json').write_text(json.dumps(sys.argv[1:]))
+''')
+        fake.chmod(0o700)
+        with patch.object(app, "binary", return_value=str(fake)), patch.object(app, "identity"), \
+                patch.object(app, "refresh"), patch.object(h, "monitor"), \
+                patch.object(h.Path, "cwd", return_value=self.cwd), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(h.termios, "tcgetattr", return_value=[]), patch.object(h.termios, "tcsetattr"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(h.supervise(self.store, current, ["--stay", "--", "--help"]), 0)
+        self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", "--help"])
+        with self.assertRaisesRegex(app.UserError, "cannot be combined with --resume"):
+            with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
+                h.supervise(self.store, current, ["--resume", "abc", "--", "--help"])
 
     def test_supervisor_resumes_on_the_account_that_holds_the_conversation(self):
         current = self.profile("current", "claude")
