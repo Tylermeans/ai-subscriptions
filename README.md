@@ -90,8 +90,8 @@ Swap `claude` for `codex` in any of these. `ai-sub --help` lists every command.
 | Pick the account new sessions use | `ai-sub use claude NAME` |
 | Start a session | `claude` or `codex` (same as `ai-sub run claude` / `ai-sub run codex`) |
 | Start on a specific account once | `ai-sub run claude NAME` |
-| Keep a session on its own account (no automatic handoff) | `ai-sub claude NAME --stay "task"` |
-| Let a session hand off only to certain accounts | `ai-sub claude NAME --accounts OTHER,OTHER2 "task"` |
+| Keep a session on its own account (no automatic handoff) | `ai-sub run claude NAME --stay "task"` |
+| Let a session hand off only to certain accounts | `ai-sub run claude NAME --accounts OTHER,OTHER2 "task"` |
 | Move a running Claude session to another account | `/account` inside Claude, or `ai-sub switch claude/NAME` from its shell |
 | Turn automatic handoffs on or off | `ai-sub auto on claude` / `ai-sub auto off claude` |
 | See the handoff policy and managed sessions | `ai-sub auto status`, `ai-sub sessions` |
@@ -434,9 +434,9 @@ Each session can be limited to the accounts you want it to spend, so one job
 does not use another account's quota:
 
 ```sh
-ai-sub claude refractors --stay "Cardex report channel"      # never leaves refractors
-ai-sub claude tjm --accounts midwest "Weekly report"          # tjm, then only midwest
-claude --accounts tjm,midwest "Weekly report"                 # same, from the selected account
+ai-sub run claude refractors --stay "Cardex report channel"  # never leaves refractors
+ai-sub run claude tjm --accounts midwest "Weekly report"      # tjm, then only midwest
+claude --accounts tjm,midwest "Weekly report"                # from the selected account
 ```
 
 - `--stay` keeps the session on the account it starts on. `--accounts A,B`

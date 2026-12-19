@@ -105,6 +105,18 @@ class NativeShellTests(unittest.TestCase):
                     self.assertEqual(execute.call_args.args[1], ["/native/provider", *extra])
                     self.assertEqual(execute.call_args.args[2], dict(os.environ))
 
+    def test_headless_runs_drop_ai_subs_account_limit_instead_of_passing_it_on(self):
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+             patch.object(sys.stdout, "isatty", return_value=True), \
+             patch.object(app, "Store", side_effect=AssertionError("must not open registry")), \
+             patch.object(app, "binary", return_value="/native/provider"), \
+             patch.object(os, "execvpe") as execute:
+            native.launch("claude", ["--stay", "-p", "Foreman worker prompt"])
+            self.assertEqual(execute.call_args.args[1], ["/native/provider", "-p", "Foreman worker prompt"])
+            native.launch("claude", ["--accounts", "tjm", "--print", "--append-system-prompt", "--stay", "task"])
+            self.assertEqual(execute.call_args.args[1],
+                             ["/native/provider", "--print", "--append-system-prompt", "--stay", "task"])
+
     def test_interactive_login_repairs_selected_profile_with_handoffs_on_or_off(self):
         for automatic in (False, True):
             for extra in (["login"], ["auth", "login"],

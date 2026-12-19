@@ -64,6 +64,9 @@ def launch(provider, extra):
     if passthrough(provider, extra):
         # No Store, login checks, environment cleanup, or hooks for native admin
         # commands and headless workers. Shell functions are invisible to which().
+        # A headless run never hands off, so ai-sub's own account limit is dropped, never passed on.
+        from handoff import split_scope
+        extra, _ = split_scope(provider, extra, strict=False)
         command = [app.binary(provider), *extra]
         os.execvpe(command[0], command, dict(os.environ))
         return 0

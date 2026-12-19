@@ -968,15 +968,21 @@ assert state.get('handoff_path') is None
         self.assertEqual(result, 0)
         self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/midwest")
 
-    def test_split_scope_takes_out_only_ai_subs_own_account_limit(self):
+    def test_split_scope_reads_the_limit_only_at_the_front(self):
         self.assertEqual(h.split_scope("claude", ["--stay", "--permission-mode", "auto", "Fix it"]),
                          (["--permission-mode", "auto", "Fix it"], {"stay": True}))
         self.assertEqual(h.split_scope("claude", ["--accounts", "tjm,midwest", "--accounts=work", "Fix it"]),
                          (["Fix it"], {"accounts": ["tjm", "midwest", "work"]}))
-        # A prompt after -- is never read as an option, and a bare --resume keeps the next option.
-        self.assertEqual(h.split_scope("claude", ["--resume", "--stay", "--", "--stay"]),
-                         (["--resume", "--", "--stay"], {"stay": True}))
         self.assertEqual(h.split_scope("claude", ["--model", "opus", "Fix it"]), (["--model", "opus", "Fix it"], None))
+        # Managed: one placed after the CLI's own options is an error, never silently moved (a bare --resume
+        # would otherwise take the task as its search).
+        for late in (["--resume", "--stay", "Continue"], ["--model", "opus", "--accounts=two", "Fix"]):
+            with self.assertRaisesRegex(app.UserError, "Put --stay or --accounts first", msg=late):
+                h.split_scope("claude", late)
+        # After -- it is the task's text, and unmanaged launches leave a later one alone (a system prompt's value).
+        self.assertEqual(h.split_scope("claude", ["--stay", "--", "--stay"]), (["--", "--stay"], {"stay": True}))
+        self.assertEqual(h.split_scope("claude", ["--append-system-prompt", "--stay", "Task"], strict=False),
+                         (["--append-system-prompt", "--stay", "Task"], None))
         for bad in (["--accounts"], ["--accounts", "--stay"], ["--accounts", "a,,b"], ["--stay", "--accounts", "a"]):
             with self.assertRaises(app.UserError, msg=bad):
                 h.split_scope("claude", bad)

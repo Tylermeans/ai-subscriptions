@@ -438,25 +438,20 @@ def preflight(store, profile, cwd):
         return False
 
 
-def split_scope(provider, extra):
-    """Take ai-sub's own per-session account limit out of the arguments; it never reaches the native CLI.
+def split_scope(provider, extra, strict=True):
+    """Take ai-sub's own per-session account limit off the front of the arguments; it never reaches the native CLI.
 
     --stay keeps the session on the account it starts on (no automatic handoff).
     --accounts A,B (or --accounts=A,B, repeatable) lets automatic handoffs move it only among the starting
-    account and those named. Returns (remaining arguments, scope), where scope is None (any account),
-    {"stay": True} or {"accounts": [names in order]}. Arguments after -- are a prompt and are left alone.
+    account and those named. They are read only before the native CLI's own arguments, so a native option's
+    value (a system prompt, a --resume search) is never taken for one. strict (managed sessions): one placed
+    later is an error rather than passed on. Returns (remaining arguments, scope), where scope is None (any
+    account), {"stay": True} or {"accounts": [names in order]}.
     """
-    values = ({"-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval"} if provider == "codex"
-              else {"--model", "--effort", "--permission-mode"})
-    # Only options that always take a value are skipped with it (--resume may stand alone).
-    rest, names, stay = [], [], False
-    i = 0
+    names, stay, i = [], False, 0
     while i < len(extra):
         arg = extra[i]
         key, equals, value = arg.partition("=")
-        if arg == "--":
-            rest += extra[i:]
-            break
         if arg == "--stay":
             stay = True
         elif key == "--accounts":
@@ -466,16 +461,20 @@ def split_scope(provider, extra):
                     raise app.UserError("--accounts needs account names, for example --accounts work,personal.")
                 value = extra[i]
             parts = [part.strip() for part in value.split(",")]
-            if not parts or any(not part for part in parts):
+            if any(not part for part in parts):
                 raise app.UserError("--accounts needs account names separated by commas, for example --accounts work,personal.")
             names += [part for part in parts if part not in names]
-        elif key in values and not equals and i + 1 < len(extra):
-            rest += extra[i:i + 2]
-            i += 2
-            continue
         else:
-            rest.append(arg)
+            break
         i += 1
+    rest = list(extra[i:])
+    if strict:
+        for arg in rest:
+            if arg == "--":
+                break
+            if arg == "--stay" or arg.partition("=")[0] == "--accounts":
+                raise app.UserError("Put --stay or --accounts first: after the account name, before the CLI's own "
+                                    "options and the task.")
     if stay and names:
         raise app.UserError("Use either --stay or --accounts, not both.")
     return rest, ({"stay": True} if stay else {"accounts": names} if names else None)

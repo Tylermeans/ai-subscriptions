@@ -935,7 +935,7 @@ def main(argv=None):
             return supervise(store, profile, extra)
         # Without automatic handoffs a session never changes account: the limit has nothing to do, but it is
         # still checked (an unknown account is an error) and never passed to the native CLI.
-        extra, scope = split_scope(args.provider, extra)
+        extra, scope = split_scope(args.provider, extra, strict=False)
         if scope:
             allowed_profiles(store, profile, scope)
             print(f"ai-sub: automatic handoffs are off for {args.provider}, so this session stays on "

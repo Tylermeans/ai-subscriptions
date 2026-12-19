@@ -211,6 +211,9 @@ def save_run(store, identifier):
     account = state.get("profile")
     conversation.update(source_run=str(run_path), account=account, status="saved from native session",
                         title="Recovered conversation")
+    if state.get("allowed_profiles") is not None:
+        # The run's account limit (--stay / --accounts) carries over: automatic selection here keeps to it.
+        conversation.update(allowed_accounts=list(state["allowed_profiles"]))
     for prompt in state.get("prompts", []):
         conversation.append("user", prompt, account)
     if state.get("handoff_path"):
