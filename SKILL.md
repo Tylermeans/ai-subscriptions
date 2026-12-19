@@ -65,6 +65,11 @@ their verified capacity and checkpoint checks.
    email. When the user asks to switch, run `ai-sub use PROVIDER NAME`; a new
    `ai-sub run PROVIDER` session then uses that profile. A specific launch can use
    `ai-sub run PROVIDER NAME -- CLI_ARGUMENTS`.
+5. To keep one job from spending another account's quota, limit that session:
+   `ai-sub run PROVIDER NAME --stay` (never hands off) or
+   `ai-sub run PROVIDER NAME --accounts OTHER,OTHER2` (hands off only among those).
+   The limit lasts for the managed run and never reaches the native CLI;
+   `/account` and `ai-sub switch` are the person's own choice and are not limited.
 
 The global installer configures zsh/bash so new terminals route ordinary
 interactive `claude` / `codex` commands through `ai-sub run` with the selected

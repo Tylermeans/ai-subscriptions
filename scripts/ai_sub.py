@@ -930,9 +930,16 @@ def main(argv=None):
         name = extra.pop(0) if extra and not extra[0].startswith("-") else None
         profile = store.profile(args.provider, name)
         extra = extra[1:] if extra[:1] == ["--"] else extra
-        from handoff import policy, supervise
+        from handoff import allowed_profiles, policy, split_scope, supervise
         if policy(store, args.provider)["enabled"]:
             return supervise(store, profile, extra)
+        # Without automatic handoffs a session never changes account: the limit has nothing to do, but it is
+        # still checked (an unknown account is an error) and never passed to the native CLI.
+        extra, scope = split_scope(args.provider, extra)
+        if scope:
+            allowed_profiles(store, profile, scope)
+            print(f"ai-sub: automatic handoffs are off for {args.provider}, so this session stays on "
+                  f"{profile_key(profile)} anyway.", file=sys.stderr, flush=True)
         identity(store, profile)
         command, env = session_command(store, profile, extra)
         print(f'Starting {profile_key(profile)}', file=sys.stderr, flush=True)

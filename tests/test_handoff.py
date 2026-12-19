@@ -968,6 +968,81 @@ assert state.get('handoff_path') is None
         self.assertEqual(result, 0)
         self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/midwest")
 
+    def test_split_scope_takes_out_only_ai_subs_own_account_limit(self):
+        self.assertEqual(h.split_scope("claude", ["--stay", "--permission-mode", "auto", "Fix it"]),
+                         (["--permission-mode", "auto", "Fix it"], {"stay": True}))
+        self.assertEqual(h.split_scope("claude", ["--accounts", "tjm,midwest", "--accounts=work", "Fix it"]),
+                         (["Fix it"], {"accounts": ["tjm", "midwest", "work"]}))
+        # A prompt after -- is never read as an option, and a bare --resume keeps the next option.
+        self.assertEqual(h.split_scope("claude", ["--resume", "--stay", "--", "--stay"]),
+                         (["--resume", "--", "--stay"], {"stay": True}))
+        self.assertEqual(h.split_scope("claude", ["--model", "opus", "Fix it"]), (["--model", "opus", "Fix it"], None))
+        for bad in (["--accounts"], ["--accounts", "--stay"], ["--accounts", "a,,b"], ["--stay", "--accounts", "a"]):
+            with self.assertRaises(app.UserError, msg=bad):
+                h.split_scope("claude", bad)
+
+    def test_allowed_profiles_always_include_the_start_and_refuse_unknown_names(self):
+        self.assertIsNone(h.allowed_profiles(self.store, self.one, None))
+        self.assertEqual(h.allowed_profiles(self.store, self.one, {"stay": True}), ["codex/one"])
+        self.assertEqual(h.allowed_profiles(self.store, self.one, {"accounts": ["two", "one"]}), ["codex/one", "codex/two"])
+        with self.assertRaises(app.UserError) as caught:
+            h.allowed_profiles(self.store, self.one, {"accounts": ["nobody"]})
+        self.assertIn("no codex account named nobody", str(caught.exception))
+
+    def test_a_session_that_stays_never_requests_a_handoff(self):
+        with self.run.edit() as state:
+            state["allowed_profiles"] = ["codex/one"]
+        self.request()
+        state = self.run.read()
+        self.assertIsNone(state["pending"])
+        self.assertEqual(state["status"], "quota threshold reached; no eligible standby (stays on codex/one)")
+
+    def test_a_limited_session_hands_off_only_to_a_named_account(self):
+        three = self.profile("three")
+        self.save(three, 30)  # two (10% used) would win, but this session may use only three.
+        with self.run.edit() as state:
+            state["allowed_profiles"] = ["codex/one", "codex/three"]
+        self.request()
+        self.assertEqual(self.run.read()["pending"]["target"], "codex/three")
+        # The limit belongs to the run: a new attempt (after a handoff) keeps it.
+        self.run.begin(three)
+        self.assertEqual(self.run.read()["allowed_profiles"], ["codex/one", "codex/three"])
+
+    def test_startup_routing_respects_the_session_limit(self):
+        options, _ = h.managed_args("codex", [])
+        self.save(self.one, 100)
+        with patch.object(app, "identity"), patch.object(app, "refresh"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.two)
+            self.assertEqual(h.initial_profile(self.store, self.one, options, allowed=["codex/one"])[0], self.one)
+
+    def test_supervisor_keeps_the_limit_out_of_the_native_cli_and_on_the_run(self):
+        current = self.profile("current", "claude")
+        self.profile("midwest", "claude")
+        self.save(current, 10)
+        fake = self.cwd / "claude"
+        fake.write_text("#!" + sys.executable + "\n" + '''
+import json, os, pathlib, sys, time
+assert '--accounts' not in sys.argv and 'midwest' not in sys.argv, sys.argv
+run_json = pathlib.Path(os.environ['AI_SUB_RUN_DIR']) / 'run.json'
+deadline = time.time() + 5
+while json.loads(run_json.read_text()).get('child_pid') != os.getpid() and time.time() < deadline:
+    time.sleep(.02)
+state = json.loads(run_json.read_text())
+(pathlib.Path.cwd() / 'allowed.json').write_text(json.dumps(state['allowed_profiles']))
+''')
+        fake.chmod(0o700)
+        with patch.object(app, "binary", return_value=str(fake)), patch.object(app, "identity"), \
+                patch.object(app, "refresh"), patch.object(h, "monitor"), \
+                patch.object(h.Path, "cwd", return_value=self.cwd), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(h.termios, "tcgetattr", return_value=[]), patch.object(h.termios, "tcsetattr"), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            result = h.supervise(self.store, current, ["--accounts", "midwest", "--permission-mode", "auto", "Fix it"])
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads((self.cwd / "allowed.json").read_text()), ["claude/current", "claude/midwest"])
+        self.assertIn("automatic handoffs for this session: only claude/current, claude/midwest", output.getvalue())
+
     def test_supervisor_resumes_on_the_account_that_holds_the_conversation(self):
         current = self.profile("current", "claude")
         standby = self.profile("midwest", "claude")

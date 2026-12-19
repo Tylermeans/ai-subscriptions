@@ -438,6 +438,77 @@ def preflight(store, profile, cwd):
         return False
 
 
+def split_scope(provider, extra):
+    """Take ai-sub's own per-session account limit out of the arguments; it never reaches the native CLI.
+
+    --stay keeps the session on the account it starts on (no automatic handoff).
+    --accounts A,B (or --accounts=A,B, repeatable) lets automatic handoffs move it only among the starting
+    account and those named. Returns (remaining arguments, scope), where scope is None (any account),
+    {"stay": True} or {"accounts": [names in order]}. Arguments after -- are a prompt and are left alone.
+    """
+    values = ({"-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval"} if provider == "codex"
+              else {"--model", "--effort", "--permission-mode"})
+    # Only options that always take a value are skipped with it (--resume may stand alone).
+    rest, names, stay = [], [], False
+    i = 0
+    while i < len(extra):
+        arg = extra[i]
+        key, equals, value = arg.partition("=")
+        if arg == "--":
+            rest += extra[i:]
+            break
+        if arg == "--stay":
+            stay = True
+        elif key == "--accounts":
+            if not equals:
+                i += 1
+                if i == len(extra) or extra[i].startswith("-"):
+                    raise app.UserError("--accounts needs account names, for example --accounts work,personal.")
+                value = extra[i]
+            parts = [part.strip() for part in value.split(",")]
+            if not parts or any(not part for part in parts):
+                raise app.UserError("--accounts needs account names separated by commas, for example --accounts work,personal.")
+            names += [part for part in parts if part not in names]
+        elif key in values and not equals and i + 1 < len(extra):
+            rest += extra[i:i + 2]
+            i += 2
+            continue
+        else:
+            rest.append(arg)
+        i += 1
+    if stay and names:
+        raise app.UserError("Use either --stay or --accounts, not both.")
+    return rest, ({"stay": True} if stay else {"accounts": names} if names else None)
+
+
+def allowed_profiles(store, start, scope):
+    """The profile keys automatic handoffs may use for this session (always including the start), or None for any.
+
+    Each named account must already exist for the start's provider; an unknown name is an error, never a prompt.
+    """
+    if not scope:
+        return None
+    keys = [app.profile_key(start)]
+    for name in scope.get("accounts", []):
+        try:
+            key = app.profile_key(store.profile(start["provider"], name))
+        except app.UserError:
+            raise app.UserError(f"--accounts: no {start['provider']} account named {app.clean_text(name)}. "
+                                f"Run ai-sub list {start['provider']} to see the names.") from None
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def scope_text(allowed):
+    """How `ai-sub sessions` and startup describe a session's account limit."""
+    if allowed is None:
+        return "any account"
+    if len(allowed) == 1:
+        return f"stays on {allowed[0]}"
+    return "only " + ", ".join(allowed)
+
+
 def initial_args(provider, extra):
     """Split native resume flags from the rest: they open the first launch only.
 
@@ -578,9 +649,12 @@ def standby_profiles(store, current, rule, state, refresh=True):
             available.append(target)
         except (app.UserError, TypeError, ValueError) as exc:
             fallback_error = str(exc)
+    allowed = state.get("allowed_profiles")
     for candidate in available:
         if app.profile_key(candidate) == app.profile_key(current):
             continue
+        if allowed is not None and app.profile_key(candidate) not in allowed:
+            continue  # This session was limited to other accounts (--stay or --accounts).
         if candidate["provider"] == "claude" and full_until_reset(store, candidate, rule["threshold"]):
             continue  # Reading this standby costs a request and cannot qualify it before its reset.
         try:
@@ -624,7 +698,7 @@ def last_known_exhausted(store, profile):
                for w in json.loads(row[1]))
 
 
-def initial_profile(store, profile, options, route=True):
+def initial_profile(store, profile, options, route=True, allowed=None):
     """Prefer a verified standby, but quota monitoring must never lock the CLI shut."""
     app.identity(store, profile)
     profile = store.profile(profile["provider"], profile["name"])
@@ -643,7 +717,8 @@ def initial_profile(store, profile, options, route=True):
               "is at the handoff threshold. A later handoff continues from a checkpoint.",
               file=sys.stderr, flush=True)
         return profile, launch, None
-    state = {"provider": profile["provider"], "launch_options": options, "launch_settings": {}}
+    state = {"provider": profile["provider"], "launch_options": options, "launch_settings": {},
+             "allowed_profiles": allowed}
     # Opening a CLI must not wait on paid standby probes. Monitoring can refresh
     # quota after startup; cached capacity is sufficient for an optional route.
     candidates, error = standby_profiles(store, profile, rule, state, refresh=False)
@@ -696,7 +771,9 @@ def poll_quota(store, run, profile, attempt=None):
         else:
             data["pending"] = None
             data["ready_until"] = 0
-            data["status"] = "quota threshold reached; no eligible standby"
+            data["status"] = ("quota threshold reached; no eligible standby"
+                              if data.get("allowed_profiles") is None else
+                              f"quota threshold reached; no eligible standby ({scope_text(data['allowed_profiles'])})")
 
 
 def monitor(store, run, profile, stopped, attempt):
@@ -805,15 +882,22 @@ def replacement_prompt(data, path):
 def supervise(store, profile, extra):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise app.UserError("Automatic handoff requires an interactive terminal. Use auto off for scripts.")
+    extra, scope = split_scope(profile["provider"], extra)
+    allowed = allowed_profiles(store, profile, scope)
     extra, resume_with = initial_args(profile["provider"], extra)
     # Claude restores a resumed conversation's permission mode unless one is passed.
     options, prompt = managed_args(profile["provider"], extra, default_mode=not resume_with)
     requested_options = options
-    profile, launch, startup_source = initial_profile(store, profile, options, route=not resume_with)
+    profile, launch, startup_source = initial_profile(store, profile, options, route=not resume_with, allowed=allowed)
     options, settings = launch["options"], launch["settings"]
     cwd = Path.cwd().resolve()
     run = Run.create(store, profile["provider"], cwd, prompt)
     print(f"Managed run: {run.directory.name}; task notes stay in {run.directory}", file=sys.stderr)
+    with run.edit() as state:
+        # Kept for the whole run, so it still applies after a handoff; a manual /account switch is not limited.
+        state["allowed_profiles"] = allowed
+    if allowed is not None:
+        print(f"ai-sub: automatic handoffs for this session: {scope_text(allowed)}.", file=sys.stderr, flush=True)
     print("Codex: review /hooks in each profile. Switching waits for trusted hooks and a safe checkpoint.", file=sys.stderr)
     if startup_source:
         print(f"ai-sub: selecting fresh verified capacity on {app.profile_key(profile)} "
@@ -972,6 +1056,8 @@ def sessions(store):
         print(f'{state["id"]} | {state.get("profile", state["provider"])} | {running} | '
               f'{app.clean_text(state["status"])}')
         print(f'  Directory: {app.clean_text(state["cwd"])}')
+        if state.get("allowed_profiles") is not None:
+            print(f'  Accounts: {scope_text(state["allowed_profiles"])}')
         if state.get("fault"):
             print(f'  {state["fault"]}')
         if state.get("monitor_error"):
