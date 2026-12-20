@@ -288,6 +288,14 @@ def scope_index(home):
             app.write_json(path, data)
 
 
+def is_session_id(value):
+    try:
+        uuid.UUID(str(value))
+        return True
+    except ValueError:
+        return False
+
+
 def in_scope(state, key):
     """Whether an automatic handoff of this run may use the profile key."""
     allowed = state.get("allowed_profiles")
@@ -309,7 +317,11 @@ def apply_scope(run, state, session):
             with scope_index(home) as index:
                 ids = [session] + ([state["resume_parent"]] if state.get("resume_parent") else [])
                 found = None if index is None else next((index[i] for i in ids if isinstance(index.get(i), list)), None)
-            if index is None or (found is None and state.get("resume_fork") and not state.get("resume_parent")):
+            # A fork whose parent is not an exact conversation id (a picker, or a --resume search) cannot be matched to
+            # a record: while any limit is recorded on this machine it stays. An exact id with no record was not
+            # limited, and with no limits recorded at all there is nothing to keep.
+            if index is None or (found is None and state.get("resume_fork") and index
+                                 and not is_session_id(state.get("resume_parent"))):
                 found = [state["profile"]]
                 state["recovery_note"] = ("Account limit for this resumed conversation could not be confirmed; "
                                           "it stays on this account. Use /account to move it yourself.")
@@ -973,10 +985,11 @@ def supervise(store, profile, extra):
     allowed = allowed_profiles(store, profile, scope)
     extra, resume_with = initial_args(profile["provider"], extra)
     # Claude restores a resumed conversation's permission mode unless one is passed.
+    literal = "--" in extra  # the task was given after --: never an option or a native command
     options, prompt = managed_args(profile["provider"], extra, default_mode=not resume_with)
-    if prompt and prompt.startswith("-") and resume_with:
-        raise app.UserError("A task that starts with - cannot be combined with --resume or --continue; "
-                            "start the task with a word.")
+    if prompt and resume_with and (literal or prompt.startswith("-")):
+        raise app.UserError("A task given after --, or one that starts with -, cannot be combined with --resume "
+                            "or --continue; start the task with a word.")
     requested_options = options
     profile, launch, startup_source = initial_profile(store, profile, options, route=not resume_with, allowed=allowed)
     options, settings = launch["options"], launch["settings"]
@@ -1055,8 +1068,9 @@ def supervise(store, profile, extra):
                 print("ai-sub: automatic handoff is suspended until all hooks are trusted. "
                       "Review /hooks, then exit and restart this managed run.", file=sys.stderr, flush=True)
             # Resume flags go last: a bare --resume would take a following prompt as its value.
-            # A task that looks like an option goes after --, so the native CLI reads it as the task.
-            task = (["--", prompt] if prompt.startswith("-") else [prompt]) if prompt else []
+            # A literal task (given after --, or looking like an option) goes after --, so the native CLI reads it
+            # as the task, never as an option or one of its commands. Later prompts (a handoff's) are plain text.
+            task = (["--", prompt] if literal or prompt.startswith("-") else [prompt]) if prompt else []
             command, env = app.session_command(store, profile, options + task + resume_with,
                                                hooks=hooks_for(profile["provider"]), handoff_settings=settings)
             resume_with = []  # Replacements on any account continue from the checkpoint instead.
@@ -1124,6 +1138,7 @@ def supervise(store, profile, extra):
             with run.edit() as state:
                 state["switches"] += 1
             prompt = replacement_prompt(data, path)
+            literal = False  # a handoff's own prompt is plain text
             print(f"ai-sub: checkpoint saved; continuing with {app.profile_key(profile)}.", file=sys.stderr, flush=True)
     finally:
         signal.signal(signal.SIGINT, previous_sigint)

@@ -1020,6 +1020,12 @@ assert state.get('handoff_path') is None
         picked, _ = self.reopen("fork-2", source="fork", parent=None, fork=True)
         self.assertEqual(picked.read()["allowed_profiles"], ["codex/one"])  # stays on its own account
         self.assertIn("could not be confirmed", picked.read()["recovery_note"])
+        # A fork opened by a --resume search (not an exact id) cannot be matched either: it stays.
+        searched, _ = self.reopen("fork-3", source="fork", parent="Cardex report", fork=True)
+        self.assertEqual(searched.read()["allowed_profiles"], ["codex/one"])
+        # An exact id with no record was not a limited conversation: its fork is not limited.
+        free, _ = self.reopen("fork-4", source="fork", parent="02024e0b-cc94-4dc4-8b67-f9b389f15e05", fork=True)
+        self.assertIsNone(free.read()["allowed_profiles"])
 
     def test_resuming_the_outgoing_conversation_after_a_handoff_keeps_the_limit(self):
         self.limited(["codex/one", "codex/two"])
@@ -1159,10 +1165,14 @@ while json.loads(run_json.read_text()).get('child_pid') != os.getpid() and time.
                 patch.object(h.termios, "tcgetattr", return_value=[]), patch.object(h.termios, "tcsetattr"), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(h.supervise(self.store, current, ["--stay", "--", "--help"]), 0)
-        self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", "--help"])
-        with self.assertRaisesRegex(app.UserError, "cannot be combined with --resume"):
-            with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
-                h.supervise(self.store, current, ["--resume", "abc", "--", "--help"])
+            self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", "--help"])
+            # A literal task shaped like a native command is still the task.
+            self.assertEqual(h.supervise(self.store, current, ["--stay", "--", "mcp"]), 0)
+            self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", "mcp"])
+        for literal in ("--help", "login"):
+            with self.assertRaisesRegex(app.UserError, "cannot be combined with --resume"):
+                with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
+                    h.supervise(self.store, current, ["--resume", "abc", "--", literal])
 
     def test_supervisor_resumes_on_the_account_that_holds_the_conversation(self):
         current = self.profile("current", "claude")
