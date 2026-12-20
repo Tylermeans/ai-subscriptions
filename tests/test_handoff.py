@@ -1085,6 +1085,27 @@ assert state.get('handoff_path') is None
         self.reopen("conversation-y", explicit=["codex/one", "codex/two"])
         self.assertEqual(self.reopen("conversation-y")[0].read()["allowed_profiles"], ["codex/one", "codex/two"])
 
+    def test_a_branch_after_an_in_session_resume_takes_the_resumed_conversations_limit(self):
+        for run_limit in (["codex/one", "codex/two"], None):
+            with self.subTest(run_limit=run_limit):
+                with h.scope_index(self.store.home) as index:
+                    index.clear()
+                    index["conversation-y"] = ["codex/one"]
+                with self.run.edit() as state:
+                    state.update(allowed_profiles=run_limit, scope_explicit=run_limit is not None,
+                                 scoped_sessions=[], conversation_scope=run_limit)
+                    state.pop("conversation_scope")
+                self.event("UserPromptSubmit")
+                self.event("SessionStart", session_id="conversation-y", source="resume")  # /resume Y
+                self.event("SessionStart", session_id="branch-z", source="resume")        # /branch Y into Z
+                reopened, attempt = self.reopen("branch-z")
+                self.assertEqual(reopened.read()["allowed_profiles"], ["codex/one"])
+                with reopened.edit() as state:
+                    state.update(session_id="branch-z", resume_launch="bound")
+                with patch.object(app, "refresh"), patch.object(app, "identity"):
+                    h.poll_quota(self.store, reopened, self.one, attempt)
+                self.assertIsNone(reopened.read()["pending"])
+
     def test_only_the_exact_hyphenated_id_counts_as_a_conversation_id(self):
         canonical = "02024e0b-cc94-4dc4-8b67-f9b389f15e05"
         self.assertTrue(h.is_session_id(canonical) and h.is_session_id(canonical.upper()))

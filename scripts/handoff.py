@@ -335,6 +335,25 @@ def apply_scope(run, state, session):
     record_scope(run, state, session, replace=bool(state.get("scope_explicit")))
 
 
+def follow_conversation(run, state, session):
+    """Inside a running session the native conversation changed (/resume, /branch, a fork, /clear).
+
+    A conversation that already has a record keeps it and becomes the one whose limit later branches inherit; a new
+    one (a branch of the open conversation) is recorded with the open conversation's limit, which is the run's own
+    until it switches to a recorded one. Unreadable records change nothing.
+    """
+    effective = state.get("conversation_scope", state.get("allowed_profiles"))
+    with scope_index(run.directory.parent.parent) as index:
+        if index is None:
+            return
+        existing = index.get(session)
+        if isinstance(existing, list):
+            effective = existing
+        elif effective is not None:
+            index[session] = list(effective)
+    state["conversation_scope"] = None if effective is None else list(effective)
+
+
 def record_scope(run, state, session, replace=False):
     """Record a limited run's limit against a native session id it uses (once per id).
 
@@ -377,9 +396,9 @@ def hook_event(run, payload, attempt):
                 state["resume_launch"] = "bound"
             else:
                 if event == "SessionStart":
-                    # An in-session branch, fork or /clear is a new conversation of this limited run: it keeps the
-                    # limit when it is resumed later, although handoffs are suspended for this run now.
-                    record_scope(run, state, session)
+                    # Handoffs are suspended for this run now, but the conversation it switched to is followed so
+                    # the right limit is kept when it is resumed later.
+                    follow_conversation(run, state, session)
                 if event == "SessionStart" and source in ("clear", *RESUMED_SOURCES):
                     state["fault"] = ("Native session changed; exit and start a managed run for this "
                                       "conversation again (Claude: claude --resume).")
