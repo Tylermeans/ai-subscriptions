@@ -968,6 +968,275 @@ assert state.get('handoff_path') is None
         self.assertEqual(result, 0)
         self.assertEqual((self.cwd / "started-profile.txt").read_text(), "claude/midwest")
 
+    def test_split_scope_reads_the_limit_only_at_the_front(self):
+        self.assertEqual(h.split_scope("claude", ["--stay", "--permission-mode", "auto", "Fix it"]),
+                         (["--permission-mode", "auto", "Fix it"], {"stay": True}))
+        self.assertEqual(h.split_scope("claude", ["--accounts", "tjm,midwest", "--accounts=work", "Fix it"]),
+                         (["Fix it"], {"accounts": ["tjm", "midwest", "work"]}))
+        self.assertEqual(h.split_scope("claude", ["--model", "opus", "Fix it"]), (["--model", "opus", "Fix it"], None))
+        # Managed: one placed after the CLI's own options is an error, never silently moved (a bare --resume
+        # would otherwise take the task as its search).
+        for late in (["--resume", "--stay", "Continue"], ["--model", "opus", "--accounts=two", "Fix"]):
+            with self.assertRaisesRegex(app.UserError, "Put --stay or --accounts first", msg=late):
+                h.split_scope("claude", late)
+        # After -- it is the task's text, and unmanaged launches leave a later one alone (a system prompt's value).
+        self.assertEqual(h.split_scope("claude", ["--stay", "--", "--stay"]), (["--", "--stay"], {"stay": True}))
+        self.assertEqual(h.split_scope("claude", ["--append-system-prompt", "--stay", "Task"], strict=False),
+                         (["--append-system-prompt", "--stay", "Task"], None))
+        for bad in (["--accounts"], ["--accounts", "--stay"], ["--accounts", "a,,b"], ["--stay", "--accounts", "a"]):
+            with self.assertRaises(app.UserError, msg=bad):
+                h.split_scope("claude", bad)
+
+    def limited(self, allowed):
+        """Limit the fixture run and let a hook record it against its native session (main-session)."""
+        with self.run.edit() as state:
+            state.update(allowed_profiles=allowed, scope_explicit=True)
+        self.event("UserPromptSubmit")
+
+    def reopen(self, session, source="resume", parent=None, fork=False, explicit=None):
+        run = h.Run.create(self.store, "codex", self.cwd)
+        attempt = run.begin(self.one, resumed=True)
+        with run.edit() as state:
+            state.update(allowed_profiles=explicit, scope_explicit=explicit is not None,
+                         resume_parent=parent, resume_fork=fork)
+        h.hook_event(run, {"hook_event_name": "SessionStart", "session_id": session, "source": source,
+                           "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        return run, attempt
+
+    def test_a_resumed_conversation_keeps_its_earlier_limit(self):
+        self.limited(["codex/one"])
+        self.assertEqual(self.reopen("main-session")[0].read()["allowed_profiles"], ["codex/one"])
+        # A limit given on the resuming launch itself wins; an unrelated conversation has none.
+        self.assertEqual(self.reopen("main-session", explicit=["codex/one", "codex/two"])[0].read()["allowed_profiles"],
+                         ["codex/one", "codex/two"])
+        self.assertIsNone(self.reopen("another-session")[0].read()["allowed_profiles"])
+
+    def test_a_fork_takes_its_parents_limit_and_an_unknown_parent_fails_closed(self):
+        self.limited(["codex/one"])
+        forked, _ = self.reopen("fork-1", source="fork", parent="main-session", fork=True)
+        self.assertEqual(forked.read()["allowed_profiles"], ["codex/one"])
+        # Its own id is recorded too, so resuming the fork later keeps the limit.
+        self.assertEqual(self.reopen("fork-1")[0].read()["allowed_profiles"], ["codex/one"])
+        picked, _ = self.reopen("fork-2", source="fork", parent=None, fork=True)
+        self.assertEqual(picked.read()["allowed_profiles"], ["codex/one"])  # stays on its own account
+        self.assertIn("could not be confirmed", picked.read()["recovery_note"])
+        # A fork opened by a --resume search (not an exact id) cannot be matched either: it stays.
+        searched, _ = self.reopen("fork-3", source="fork", parent="Cardex report", fork=True)
+        self.assertEqual(searched.read()["allowed_profiles"], ["codex/one"])
+        # An exact id with no record was not a limited conversation: its fork is not limited.
+        free, _ = self.reopen("fork-4", source="fork", parent="02024e0b-cc94-4dc4-8b67-f9b389f15e05", fork=True)
+        self.assertIsNone(free.read()["allowed_profiles"])
+
+    def test_resuming_the_outgoing_conversation_after_a_handoff_keeps_the_limit(self):
+        self.limited(["codex/one", "codex/two"])
+        attempt = self.run.begin(self.two)  # the replacement on two opens a new native session
+        h.hook_event(self.run, {"hook_event_name": "SessionStart", "session_id": "replacement-session",
+                                "source": "startup", "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        for session in ("main-session", "replacement-session"):
+            self.assertEqual(self.reopen(session)[0].read()["allowed_profiles"], ["codex/one", "codex/two"], session)
+
+    def test_an_unreadable_limit_record_keeps_a_resumed_session_on_its_account(self):
+        (self.store.home / h.SCOPE_INDEX).write_text("{not json")
+        run, _ = self.reopen("main-session")
+        self.assertEqual(run.read()["allowed_profiles"], ["codex/one"])
+
+    def test_no_handoff_is_queued_before_a_resume_picker_opens_the_conversation(self):
+        self.limited(["codex/one"])
+        run = h.Run.create(self.store, "codex", self.cwd)
+        attempt = run.begin(self.one, resumed=True)
+        with run.edit() as state:
+            state.update(allowed_profiles=None, scope_explicit=False, resume_parent=None, resume_fork=False)
+        # The picker's own temporary session starts first (source startup): the resume is still pending.
+        h.hook_event(run, {"hook_event_name": "SessionStart", "session_id": "picker-temp", "source": "startup",
+                           "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        with patch.object(app, "refresh"), patch.object(app, "identity"):
+            h.poll_quota(self.store, run, self.one, attempt)
+        self.assertIsNone(run.read()["pending"])
+        # A handoff queued anyway (an older supervisor) is withdrawn once the limited conversation opens.
+        with run.edit() as state:
+            state["pending"] = {"target": "codex/two", "fingerprint": h.fingerprint(self.two), "requested": time.time()}
+        h.hook_event(run, {"hook_event_name": "SessionStart", "session_id": "main-session", "source": "resume",
+                           "cwd": str(self.cwd), "permission_mode": "default"}, attempt)
+        self.assertEqual(run.read()["allowed_profiles"], ["codex/one"])
+        self.assertIsNone(run.read()["pending"])
+
+    def test_claiming_a_handoff_rechecks_the_limit(self):
+        self.ready()
+        self.assertEqual(self.run.read()["pending"]["target"], "codex/two")
+        with self.run.edit() as state:
+            state["allowed_profiles"] = ["codex/one"]
+        with patch.object(app, "refresh"), patch.object(app, "identity"):
+            self.assertIsNone(h.claim_handoff(self.store, self.run))
+        self.assertIsNone(self.run.read()["pending"])
+
+    def test_an_in_session_branch_of_a_limited_run_keeps_the_limit_when_resumed(self):
+        self.limited(["codex/one"])
+        # A native /branch inside the running session starts a new conversation id.
+        self.event("SessionStart", session_id="branch-1", source="resume")
+        self.assertEqual(self.reopen("branch-1")[0].read()["allowed_profiles"], ["codex/one"])
+
+    def test_an_in_session_resume_never_widens_another_conversations_limit(self):
+        with h.scope_index(self.store.home) as index:
+            index["conversation-y"] = ["codex/one"]
+        self.limited(["codex/one", "codex/two"])  # conversation X (main-session) allows one and two
+        self.event("SessionStart", session_id="conversation-y", source="resume")  # /resume Y inside X's session
+        self.assertEqual(self.reopen("conversation-y")[0].read()["allowed_profiles"], ["codex/one"])
+        # A limit named on a launch that opens Y does replace Y's record.
+        self.reopen("conversation-y", explicit=["codex/one", "codex/two"])
+        self.assertEqual(self.reopen("conversation-y")[0].read()["allowed_profiles"], ["codex/one", "codex/two"])
+
+    def test_a_branch_after_an_in_session_resume_takes_the_resumed_conversations_limit(self):
+        for run_limit in (["codex/one", "codex/two"], None):
+            with self.subTest(run_limit=run_limit):
+                with h.scope_index(self.store.home) as index:
+                    index.clear()
+                    index["conversation-y"] = ["codex/one"]
+                with self.run.edit() as state:
+                    state.update(allowed_profiles=run_limit, scope_explicit=run_limit is not None,
+                                 scoped_sessions=[], conversation_scope=run_limit)
+                    state.pop("conversation_scope")
+                self.event("UserPromptSubmit")
+                self.event("SessionStart", session_id="conversation-y", source="resume")  # /resume Y
+                self.event("SessionStart", session_id="branch-z", source="resume")        # /branch Y into Z
+                reopened, attempt = self.reopen("branch-z")
+                self.assertEqual(reopened.read()["allowed_profiles"], ["codex/one"])
+                with reopened.edit() as state:
+                    state.update(session_id="branch-z", resume_launch="bound")
+                with patch.object(app, "refresh"), patch.object(app, "identity"):
+                    h.poll_quota(self.store, reopened, self.one, attempt)
+                self.assertIsNone(reopened.read()["pending"])
+
+    def test_returning_to_the_runs_own_conversation_restores_its_limit_for_later_branches(self):
+        with h.scope_index(self.store.home) as index:
+            index["conversation-y"] = ["codex/one", "codex/two"]
+        self.limited(["codex/one"])                                                   # X: --stay
+        self.event("SessionStart", session_id="conversation-y", source="resume")      # /resume Y (wider)
+        self.event("SessionStart", session_id="main-session", source="resume")        # back to X
+        self.event("SessionStart", session_id="branch-z", source="resume")            # /branch X into Z
+        self.assertEqual(self.reopen("branch-z")[0].read()["allowed_profiles"], ["codex/one"])
+
+    def test_only_the_exact_hyphenated_id_counts_as_a_conversation_id(self):
+        canonical = "02024e0b-cc94-4dc4-8b67-f9b389f15e05"
+        self.assertTrue(h.is_session_id(canonical) and h.is_session_id(canonical.upper()))
+        for name in ("a" * 32, "{" + canonical + "}", "urn:uuid:" + canonical, "Cardex report", None):
+            self.assertFalse(h.is_session_id(name), name)
+        self.limited(["codex/one"])
+        named, _ = self.reopen("fork-5", source="fork", parent="a" * 32, fork=True)
+        self.assertEqual(named.read()["allowed_profiles"], ["codex/one"])  # a name, not an id: stays
+        # A differently cased real id still finds its record.
+        with h.scope_index(self.store.home) as index:
+            index[canonical] = ["codex/one", "codex/two"]
+        cased, _ = self.reopen("fork-6", source="fork", parent=canonical.upper(), fork=True)
+        self.assertEqual(cased.read()["allowed_profiles"], ["codex/one", "codex/two"])
+
+    def test_resume_parent_reads_every_resume_spelling(self):
+        self.assertEqual(h.resume_parent(["--resume", "abc", "--fork-session"]), ("abc", True))
+        self.assertEqual(h.resume_parent(["-rabc"]), ("abc", False))
+        self.assertEqual(h.resume_parent(["--resume=abc"]), ("abc", False))
+        self.assertEqual(h.resume_parent(["--resume", "--fork-session"]), (None, True))
+        self.assertEqual(h.resume_parent(["--continue"]), (None, False))
+
+    def test_managed_args_take_one_literal_task_after_the_separator(self):
+        rest, _ = h.split_scope("claude", ["--stay", "--", "--looks-like-an-option"])
+        self.assertEqual(h.managed_args("claude", rest), (["--permission-mode", "manual"], "--looks-like-an-option"))
+        with self.assertRaises(app.UserError):
+            h.managed_args("claude", ["--", "one", "two"])
+
+    def test_allowed_profiles_always_include_the_start_and_refuse_unknown_names(self):
+        self.assertIsNone(h.allowed_profiles(self.store, self.one, None))
+        self.assertEqual(h.allowed_profiles(self.store, self.one, {"stay": True}), ["codex/one"])
+        self.assertEqual(h.allowed_profiles(self.store, self.one, {"accounts": ["two", "one"]}), ["codex/one", "codex/two"])
+        with self.assertRaises(app.UserError) as caught:
+            h.allowed_profiles(self.store, self.one, {"accounts": ["nobody"]})
+        self.assertIn("no codex account named nobody", str(caught.exception))
+
+    def test_a_session_that_stays_never_requests_a_handoff(self):
+        with self.run.edit() as state:
+            state["allowed_profiles"] = ["codex/one"]
+        self.request()
+        state = self.run.read()
+        self.assertIsNone(state["pending"])
+        self.assertEqual(state["status"], "quota threshold reached; no eligible standby (stays on codex/one)")
+
+    def test_a_limited_session_hands_off_only_to_a_named_account(self):
+        three = self.profile("three")
+        self.save(three, 30)  # two (10% used) would win, but this session may use only three.
+        with self.run.edit() as state:
+            state["allowed_profiles"] = ["codex/one", "codex/three"]
+        self.request()
+        self.assertEqual(self.run.read()["pending"]["target"], "codex/three")
+        # The limit belongs to the run: a new attempt (after a handoff) keeps it.
+        self.run.begin(three)
+        self.assertEqual(self.run.read()["allowed_profiles"], ["codex/one", "codex/three"])
+
+    def test_startup_routing_respects_the_session_limit(self):
+        options, _ = h.managed_args("codex", [])
+        self.save(self.one, 100)
+        with patch.object(app, "identity"), patch.object(app, "refresh"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(h.initial_profile(self.store, self.one, options)[0], self.two)
+            self.assertEqual(h.initial_profile(self.store, self.one, options, allowed=["codex/one"])[0], self.one)
+
+    def test_supervisor_keeps_the_limit_out_of_the_native_cli_and_on_the_run(self):
+        current = self.profile("current", "claude")
+        self.profile("midwest", "claude")
+        self.save(current, 10)
+        fake = self.cwd / "claude"
+        fake.write_text("#!" + sys.executable + "\n" + '''
+import json, os, pathlib, sys, time
+assert '--accounts' not in sys.argv and 'midwest' not in sys.argv, sys.argv
+run_json = pathlib.Path(os.environ['AI_SUB_RUN_DIR']) / 'run.json'
+deadline = time.time() + 5
+while json.loads(run_json.read_text()).get('child_pid') != os.getpid() and time.time() < deadline:
+    time.sleep(.02)
+state = json.loads(run_json.read_text())
+(pathlib.Path.cwd() / 'allowed.json').write_text(json.dumps(state['allowed_profiles']))
+''')
+        fake.chmod(0o700)
+        with patch.object(app, "binary", return_value=str(fake)), patch.object(app, "identity"), \
+                patch.object(app, "refresh"), patch.object(h, "monitor"), \
+                patch.object(h.Path, "cwd", return_value=self.cwd), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(h.termios, "tcgetattr", return_value=[]), patch.object(h.termios, "tcsetattr"), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            result = h.supervise(self.store, current, ["--accounts", "midwest", "--permission-mode", "auto", "Fix it"])
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads((self.cwd / "allowed.json").read_text()), ["claude/current", "claude/midwest"])
+        self.assertIn("automatic handoffs for this session: only claude/current, claude/midwest", output.getvalue())
+
+    def test_a_task_that_looks_like_an_option_reaches_the_native_cli_as_the_task(self):
+        current = self.profile("current", "claude")
+        self.save(current, 10)
+        fake = self.cwd / "claude"
+        fake.write_text("#!" + sys.executable + "\n" + '''
+import json, os, pathlib, sys, time
+run_json = pathlib.Path(os.environ['AI_SUB_RUN_DIR']) / 'run.json'
+deadline = time.time() + 5
+while json.loads(run_json.read_text()).get('child_pid') != os.getpid() and time.time() < deadline:
+    time.sleep(.02)
+(pathlib.Path.cwd() / 'argv.json').write_text(json.dumps(sys.argv[1:]))
+''')
+        fake.chmod(0o700)
+        with patch.object(app, "binary", return_value=str(fake)), patch.object(app, "identity"), \
+                patch.object(app, "refresh"), patch.object(h, "monitor"), \
+                patch.object(h.Path, "cwd", return_value=self.cwd), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(h.termios, "tcgetattr", return_value=[]), patch.object(h.termios, "tcsetattr"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(h.supervise(self.store, current, ["--stay", "--", "--help"]), 0)
+            self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", "--help"])
+            # A literal task shaped like a native command is still the task.
+            self.assertEqual(h.supervise(self.store, current, ["--stay", "--", "mcp"]), 0)
+            self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", "mcp"])
+            for literal in ("--settings", "--settings={}"):
+                self.assertEqual(h.supervise(self.store, current, ["--stay", "--", literal]), 0)
+                self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", literal])
+        for literal in ("--help", "login"):
+            with self.assertRaisesRegex(app.UserError, "cannot be combined with --resume"):
+                with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
+                    h.supervise(self.store, current, ["--resume", "abc", "--", literal])
+
     def test_supervisor_resumes_on_the_account_that_holds_the_conversation(self):
         current = self.profile("current", "claude")
         standby = self.profile("midwest", "claude")

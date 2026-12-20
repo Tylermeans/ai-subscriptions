@@ -263,6 +263,112 @@ def recover_directory_fault(state):
                      directory_recovery={"tools": list(state["tools"]), "agents": list(state["agents"])})
 
 
+SCOPE_INDEX = "session-scopes.json"
+
+
+@contextlib.contextmanager
+def scope_index(home):
+    """The account limit recorded for each native session id a limited run used, under a lock.
+
+    Yields the mapping (None when the file cannot be read: callers then fail closed). Changes are written back.
+    """
+    fd = os.open(Path(home) / "session-scopes.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = Path(home) / SCOPE_INDEX
+        try:
+            data = json.loads(path.read_text()) if path.exists() else {}
+            if not isinstance(data, dict):
+                data = None
+        except (OSError, ValueError):
+            data = None
+        before = json.dumps(data, sort_keys=True)
+        yield data
+        if data is not None and json.dumps(data, sort_keys=True) != before:
+            app.write_json(path, data)
+
+
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def is_session_id(value):
+    """An exact native conversation id (the hyphenated UUID form the CLIs write), never a name that parses as one."""
+    return isinstance(value, str) and SESSION_ID.fullmatch(value) is not None
+
+
+def in_scope(state, key):
+    """Whether an automatic handoff of this run may use the profile key."""
+    allowed = state.get("allowed_profiles")
+    return allowed is None or key in allowed
+
+
+def apply_scope(run, state, session):
+    """Keep a run's account limit with every native session it uses, and give it back to a resumed one.
+
+    A conversation reopened with --resume or --continue (or forked from one) starts a new run. Unless that launch
+    named its own limit, it takes the limit recorded for the conversation it opened or forked from. Fails closed: if
+    the record cannot be read, or a fork's parent is unknown (a bare --resume picker with --fork-session), the run
+    stays on its account. A queued automatic handoff outside the restored limit is withdrawn.
+    """
+    home = run.directory.parent.parent
+    if state.get("resume_launch") == "bound" and not state.get("scope_resolved"):
+        state["scope_resolved"] = True
+        if not state.get("scope_explicit"):
+            with scope_index(home) as index:
+                parent = state.get("resume_parent")
+                ids = [session] + ([parent.lower()] if is_session_id(parent) else [])
+                found = None if index is None else next((index[i] for i in ids if isinstance(index.get(i), list)), None)
+            # A fork whose parent is not an exact conversation id (a picker, or a --resume search) cannot be matched to
+            # a record: while any limit is recorded on this machine it stays. An exact id with no record was not
+            # limited, and with no limits recorded at all there is nothing to keep.
+            if index is None or (found is None and state.get("resume_fork") and index
+                                 and not is_session_id(state.get("resume_parent"))):
+                found = [state["profile"]]
+                state["recovery_note"] = ("Account limit for this resumed conversation could not be confirmed; "
+                                          "it stays on this account. Use /account to move it yourself.")
+            if found is not None:
+                state["allowed_profiles"] = list(found)
+        pending = state.get("pending")
+        if pending and not pending.get("manual") and not in_scope(state, pending["target"]):
+            state.update(pending=None, ready_until=0, status="monitoring")
+    # The run's own conversation: a limit this launch named replaces the one recorded for it.
+    record_scope(run, state, session, replace=bool(state.get("scope_explicit")))
+
+
+def follow_conversation(run, state, session):
+    """Inside a running session the native conversation changed (/resume, /branch, a fork, /clear).
+
+    A conversation that already has a record keeps it and becomes the one whose limit later branches inherit; a new
+    one (a branch of the open conversation) is recorded with the open conversation's limit, which is the run's own
+    until it switches to a recorded one. Unreadable records change nothing.
+    """
+    effective = state.get("conversation_scope", state.get("allowed_profiles"))
+    with scope_index(run.directory.parent.parent) as index:
+        if index is None:
+            return
+        existing = index.get(session)
+        if isinstance(existing, list):
+            effective = existing
+        elif effective is not None:
+            index[session] = list(effective)
+    state["conversation_scope"] = None if effective is None else list(effective)
+
+
+def record_scope(run, state, session, replace=False):
+    """Record a limited run's limit against a native session id it uses (once per id).
+
+    A conversation that already has a record keeps it unless replace (a limit named on the launch that opened it):
+    switching to another saved conversation inside a session (/resume) never widens that conversation's own limit.
+    """
+    allowed = state.get("allowed_profiles")
+    if allowed is not None and session not in state.get("scoped_sessions", []):
+        with scope_index(run.directory.parent.parent) as index:
+            if index is not None:
+                if replace or not isinstance(index.get(session), list):
+                    index[session] = list(allowed)
+                state["scoped_sessions"] = [*state.get("scoped_sessions", []), session]
+
+
 def hook_event(run, payload, attempt):
     """Return (provider JSON output, hold Stop hook). Never save raw tool/credential payloads."""
     event = payload.get("hook_event_name")
@@ -289,12 +395,21 @@ def hook_event(run, payload, attempt):
                 state["session_id"] = session
                 state["resume_launch"] = "bound"
             else:
+                if event == "SessionStart":
+                    # Handoffs are suspended for this run now, but the conversation it switched to is followed so
+                    # the right limit is kept when it is resumed later.
+                    follow_conversation(run, state, session)
                 if event == "SessionStart" and source in ("clear", *RESUMED_SOURCES):
                     state["fault"] = ("Native session changed; exit and start a managed run for this "
                                       "conversation again (Claude: claude --resume).")
                 return {}, False
         if event != "SessionStart" and state.get("resume_launch") == "pending":
             state["resume_launch"] = "bound"
+        apply_scope(run, state, session)
+        if event == "SessionStart" and "conversation_scope" in state:
+            # Back in the run's own conversation after an in-session switch: its own limit is the open one again.
+            allowed = state.get("allowed_profiles")
+            state["conversation_scope"] = None if allowed is None else list(allowed)
         # Hook cwd is where this event ran, including shell cd and isolated
         # subagents. It is not the managed session's identity. The attempt and
         # session checks above bind events; cwd stays pinned to the launch directory.
@@ -438,6 +553,89 @@ def preflight(store, profile, cwd):
         return False
 
 
+def split_scope(provider, extra, strict=True):
+    """Take ai-sub's own per-session account limit off the front of the arguments; it never reaches the native CLI.
+
+    --stay keeps the session on the account it starts on (no automatic handoff).
+    --accounts A,B (or --accounts=A,B, repeatable) lets automatic handoffs move it only among the starting
+    account and those named. They are read only before the native CLI's own arguments, so a native option's
+    value (a system prompt, a --resume search) is never taken for one. strict (managed sessions): one placed
+    later is an error rather than passed on. Returns (remaining arguments, scope), where scope is None (any
+    account), {"stay": True} or {"accounts": [names in order]}.
+    """
+    names, stay, i = [], False, 0
+    while i < len(extra):
+        arg = extra[i]
+        key, equals, value = arg.partition("=")
+        if arg == "--stay":
+            stay = True
+        elif key == "--accounts":
+            if not equals:
+                i += 1
+                if i == len(extra) or extra[i].startswith("-"):
+                    raise app.UserError("--accounts needs account names, for example --accounts work,personal.")
+                value = extra[i]
+            parts = [part.strip() for part in value.split(",")]
+            if any(not part for part in parts):
+                raise app.UserError("--accounts needs account names separated by commas, for example --accounts work,personal.")
+            names += [part for part in parts if part not in names]
+        else:
+            break
+        i += 1
+    rest = list(extra[i:])
+    if strict:
+        for arg in rest:
+            if arg == "--":
+                break
+            if arg == "--stay" or arg.partition("=")[0] == "--accounts":
+                raise app.UserError("Put --stay or --accounts first: after the account name, before the CLI's own "
+                                    "options and the task.")
+    if stay and names:
+        raise app.UserError("Use either --stay or --accounts, not both.")
+    return rest, ({"stay": True} if stay else {"accounts": names} if names else None)
+
+
+def resume_parent(resume_with):
+    """(the conversation id a --resume ID / -rID opens or forks from, or None; whether --fork-session was given)."""
+    parent = None
+    for i, arg in enumerate(resume_with):
+        if arg in ("--resume", "-r") and i + 1 < len(resume_with) and not resume_with[i + 1].startswith("-"):
+            parent = resume_with[i + 1]
+        elif arg.startswith("--resume="):
+            parent = arg.split("=", 1)[1] or None
+        elif arg.startswith("-r") and len(arg) > 2 and not arg.startswith("--"):
+            parent = arg[2:]
+    return parent, "--fork-session" in resume_with
+
+
+def allowed_profiles(store, start, scope):
+    """The profile keys automatic handoffs may use for this session (always including the start), or None for any.
+
+    Each named account must already exist for the start's provider; an unknown name is an error, never a prompt.
+    """
+    if not scope:
+        return None
+    keys = [app.profile_key(start)]
+    for name in scope.get("accounts", []):
+        try:
+            key = app.profile_key(store.profile(start["provider"], name))
+        except app.UserError:
+            raise app.UserError(f"--accounts: no {start['provider']} account named {app.clean_text(name)}. "
+                                f"Run ai-sub list {start['provider']} to see the names.") from None
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def scope_text(allowed):
+    """How `ai-sub sessions` and startup describe a session's account limit."""
+    if allowed is None:
+        return "any account"
+    if len(allowed) == 1:
+        return f"stays on {allowed[0]}"
+    return "only " + ", ".join(allowed)
+
+
 def initial_args(provider, extra):
     """Split native resume flags from the rest: they open the first launch only.
 
@@ -519,6 +717,14 @@ def managed_args(provider, extra, default_mode=True):
             options += [key, value]
         elif arg in flags:
             options.append(arg)
+        elif arg == "--":
+            # Everything after -- is the task's own text, even if it looks like an option: one quoted task.
+            literal = extra[i + 1:]
+            if len(literal) > 1 or (literal and prompt is not None):
+                raise app.UserError("Give one quoted task after --.")
+            if literal:
+                prompt = literal[0]
+            break
         elif not arg.startswith("-") and prompt is None and arg not in native_commands:
             prompt = arg
         else:
@@ -578,9 +784,12 @@ def standby_profiles(store, current, rule, state, refresh=True):
             available.append(target)
         except (app.UserError, TypeError, ValueError) as exc:
             fallback_error = str(exc)
+    allowed = state.get("allowed_profiles")
     for candidate in available:
         if app.profile_key(candidate) == app.profile_key(current):
             continue
+        if allowed is not None and app.profile_key(candidate) not in allowed:
+            continue  # This session was limited to other accounts (--stay or --accounts).
         if candidate["provider"] == "claude" and full_until_reset(store, candidate, rule["threshold"]):
             continue  # Reading this standby costs a request and cannot qualify it before its reset.
         try:
@@ -624,7 +833,7 @@ def last_known_exhausted(store, profile):
                for w in json.loads(row[1]))
 
 
-def initial_profile(store, profile, options, route=True):
+def initial_profile(store, profile, options, route=True, allowed=None):
     """Prefer a verified standby, but quota monitoring must never lock the CLI shut."""
     app.identity(store, profile)
     profile = store.profile(profile["provider"], profile["name"])
@@ -643,7 +852,8 @@ def initial_profile(store, profile, options, route=True):
               "is at the handoff threshold. A later handoff continues from a checkpoint.",
               file=sys.stderr, flush=True)
         return profile, launch, None
-    state = {"provider": profile["provider"], "launch_options": options, "launch_settings": {}}
+    state = {"provider": profile["provider"], "launch_options": options, "launch_settings": {},
+             "allowed_profiles": allowed}
     # Opening a CLI must not wait on paid standby probes. Monitoring can refresh
     # quota after startup; cached capacity is sufficient for an optional route.
     candidates, error = standby_profiles(store, profile, rule, state, refresh=False)
@@ -672,6 +882,8 @@ def poll_quota(store, run, profile, attempt=None):
         return
     if state.get("fault") or not state.get("session_id"):
         return
+    if state.get("resume_launch") == "pending":
+        return  # A bare --resume has not opened the chosen conversation yet: its account limit is not known.
     current = store.profile(profile["provider"], profile["name"])
     if fingerprint(current) != state["fingerprint"]:
         run.change(attempt, fault="Account metadata changed; restart this session.")
@@ -696,7 +908,9 @@ def poll_quota(store, run, profile, attempt=None):
         else:
             data["pending"] = None
             data["ready_until"] = 0
-            data["status"] = "quota threshold reached; no eligible standby"
+            data["status"] = ("quota threshold reached; no eligible standby"
+                              if data.get("allowed_profiles") is None else
+                              f"quota threshold reached; no eligible standby ({scope_text(data['allowed_profiles'])})")
 
 
 def monitor(store, run, profile, stopped, attempt):
@@ -741,7 +955,8 @@ def claim_handoff(store, run):
         manual = bool(pending.get("manual"))
         if (fingerprint(current) != state["fingerprint"] or fingerprint(target) != pending["fingerprint"]
                 or not (manual_eligible(store, current, target) if manual else
-                        rule["enabled"] and eligible(store, current, target, rule["threshold"])
+                        rule["enabled"] and in_scope(state, pending["target"])
+                        and eligible(store, current, target, rule["threshold"])
                         and needs_switch(store.latest(current), rule["threshold"]))):
             state.update(pending=None, ready_until=0, status="handoff cancelled; quota or profile changed")
             return None
@@ -805,15 +1020,28 @@ def replacement_prompt(data, path):
 def supervise(store, profile, extra):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise app.UserError("Automatic handoff requires an interactive terminal. Use auto off for scripts.")
+    extra, scope = split_scope(profile["provider"], extra)
+    allowed = allowed_profiles(store, profile, scope)
     extra, resume_with = initial_args(profile["provider"], extra)
     # Claude restores a resumed conversation's permission mode unless one is passed.
+    literal = "--" in extra  # the task was given after --: never an option or a native command
     options, prompt = managed_args(profile["provider"], extra, default_mode=not resume_with)
+    if prompt and resume_with and (literal or prompt.startswith("-")):
+        raise app.UserError("A task given after --, or one that starts with -, cannot be combined with --resume "
+                            "or --continue; start the task with a word.")
     requested_options = options
-    profile, launch, startup_source = initial_profile(store, profile, options, route=not resume_with)
+    profile, launch, startup_source = initial_profile(store, profile, options, route=not resume_with, allowed=allowed)
     options, settings = launch["options"], launch["settings"]
     cwd = Path.cwd().resolve()
     run = Run.create(store, profile["provider"], cwd, prompt)
     print(f"Managed run: {run.directory.name}; task notes stay in {run.directory}", file=sys.stderr)
+    with run.edit() as state:
+        # Kept for the whole run, so it still applies after a handoff; a manual /account switch is not limited.
+        state["allowed_profiles"] = allowed
+        state["scope_explicit"] = scope is not None
+        state["resume_parent"], state["resume_fork"] = resume_parent(resume_with)
+    if allowed is not None:
+        print(f"ai-sub: automatic handoffs for this session: {scope_text(allowed)}.", file=sys.stderr, flush=True)
     print("Codex: review /hooks in each profile. Switching waits for trusted hooks and a safe checkpoint.", file=sys.stderr)
     if startup_source:
         print(f"ai-sub: selecting fresh verified capacity on {app.profile_key(profile)} "
@@ -859,7 +1087,8 @@ def supervise(store, profile, extra):
                     app.refresh(store, profile, standby=True)
                 if (route_lost or fingerprint(profile) != expected_target
                         or not (manual_eligible(store, outgoing, profile) if handoff.get("manual") else
-                                rule["enabled"] and eligible(store, outgoing, profile, rule["threshold"]))):
+                                rule["enabled"] and in_scope(state, app.profile_key(profile))
+                                and eligible(store, outgoing, profile, rule["threshold"]))):
                     if startup_source:
                         # The startup route was optional: no task has begun, so open the
                         # selected account with its own options rather than nothing.
@@ -878,7 +1107,10 @@ def supervise(store, profile, extra):
                 print("ai-sub: automatic handoff is suspended until all hooks are trusted. "
                       "Review /hooks, then exit and restart this managed run.", file=sys.stderr, flush=True)
             # Resume flags go last: a bare --resume would take a following prompt as its value.
-            command, env = app.session_command(store, profile, options + ([prompt] if prompt else []) + resume_with,
+            # A literal task (given after --, or looking like an option) goes after --, so the native CLI reads it
+            # as the task, never as an option or one of its commands. Later prompts (a handoff's) are plain text.
+            task = (["--", prompt] if literal or prompt.startswith("-") else [prompt]) if prompt else []
+            command, env = app.session_command(store, profile, options + task + resume_with,
                                                hooks=hooks_for(profile["provider"]), handoff_settings=settings)
             resume_with = []  # Replacements on any account continue from the checkpoint instead.
             env.update(AI_SUB_RUN_DIR=str(run.directory), AI_SUB_RUN_ATTEMPT=attempt)
@@ -945,6 +1177,7 @@ def supervise(store, profile, extra):
             with run.edit() as state:
                 state["switches"] += 1
             prompt = replacement_prompt(data, path)
+            literal = False  # a handoff's own prompt is plain text
             print(f"ai-sub: checkpoint saved; continuing with {app.profile_key(profile)}.", file=sys.stderr, flush=True)
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
@@ -972,6 +1205,8 @@ def sessions(store):
         print(f'{state["id"]} | {state.get("profile", state["provider"])} | {running} | '
               f'{app.clean_text(state["status"])}')
         print(f'  Directory: {app.clean_text(state["cwd"])}')
+        if state.get("allowed_profiles") is not None:
+            print(f'  Accounts: {scope_text(state["allowed_profiles"])}')
         if state.get("fault"):
             print(f'  {state["fault"]}')
         if state.get("monitor_error"):

@@ -90,6 +90,8 @@ Swap `claude` for `codex` in any of these. `ai-sub --help` lists every command.
 | Pick the account new sessions use | `ai-sub use claude NAME` |
 | Start a session | `claude` or `codex` (same as `ai-sub run claude` / `ai-sub run codex`) |
 | Start on a specific account once | `ai-sub run claude NAME` |
+| Keep a session on its own account (no automatic handoff) | `ai-sub run claude NAME --stay "task"` |
+| Let a session hand off only to certain accounts | `ai-sub run claude NAME --accounts OTHER,OTHER2 "task"` |
 | Move a running Claude session to another account | `/account` inside Claude, or `ai-sub switch claude/NAME` from its shell |
 | Turn automatic handoffs on or off | `ai-sub auto on claude` / `ai-sub auto off claude` |
 | See the handoff policy and managed sessions | `ai-sub auto status`, `ai-sub sessions` |
@@ -425,6 +427,35 @@ and history remain accessible even when the last reading reported a limit.
 Startup does not make paid Claude standby probes. An empty or stale reading does not erase an earlier full
 window whose recorded reset is still in the future. This startup check does not
 need a checkpoint because the new task has not begun.
+
+### Keep a session on chosen accounts
+
+Each session can be limited to the accounts you want it to spend, so one job
+does not use another account's quota:
+
+```sh
+ai-sub run claude refractors --stay "Cardex report channel"  # never leaves refractors
+ai-sub run claude tjm --accounts midwest "Weekly report"      # tjm, then only midwest
+claude --accounts tjm,midwest "Weekly report"                # from the selected account
+```
+
+- `--stay` keeps the session on the account it starts on. `--accounts A,B`
+  lets automatic handoffs move it only among the starting account and those
+  named (repeat the option or separate names with commas).
+- The limit belongs to the session: it still applies after a handoff, also at
+  startup routing, and `ai-sub sessions` shows it. Reopening the conversation
+  with `--resume` or `--continue` keeps it, unless that launch names its own.
+  Recovering the session into `ai-sub chat` keeps it for automatic selection.
+- Put the options right after the account name, before Claude's own options and
+  the task. They are ai-sub's own and never reach the native CLI; an unknown
+  account name is an error.
+- When no account in the limit has room, the session stays where it is
+  (status: "no eligible standby") instead of moving to another account; it
+  stops when that account's quota runs out.
+- `/account NAME` (or `ai-sub switch`) still moves the session to any account
+  you choose yourself.
+- With automatic handoffs off, every session already stays on its account; the
+  options are accepted and checked but change nothing.
 
 For a handoff to happen:
 

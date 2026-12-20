@@ -44,6 +44,11 @@ def passthrough(provider, extra):
 
 
 def launch(provider, extra):
+    # ai-sub's own account limit (--stay / --accounts) comes first; native commands and passthrough are recognised
+    # after it. A managed start gets the original arguments, so supervise() still reads the limit.
+    from handoff import split_scope
+    managed_extra = list(extra)
+    extra, _ = split_scope(provider, extra, strict=False)
     # Login must work before identity checks and handoff argument validation.
     # Use the same profile as interactive sessions, including for auth status
     # and logout; authenticating the native default home cannot repair it.
@@ -64,12 +69,13 @@ def launch(provider, extra):
     if passthrough(provider, extra):
         # No Store, login checks, environment cleanup, or hooks for native admin
         # commands and headless workers. Shell functions are invisible to which().
+        # A headless run never hands off, so ai-sub's own account limit is dropped, never passed on.
         command = [app.binary(provider), *extra]
         os.execvpe(command[0], command, dict(os.environ))
         return 0
     try:
         try:
-            return app.main(["run", provider, "--", *extra])
+            return app.main(["run", provider, "--", *managed_extra])
         except app.LoginNeeded as exc:
             if not interactive:
                 raise
@@ -77,7 +83,7 @@ def launch(provider, extra):
             # continue, instead of sending the person off to another command.
             print(f"ai-sub: {exc}", file=sys.stderr, flush=True)
             app.login(app.Store(), exc.profile)
-            return app.main(["run", provider, "--", *extra])
+            return app.main(["run", provider, "--", *managed_extra])
     except app.UserError as exc:
         raise app.UserError(f"{exc}\nShell integration is active. For an unmanaged native invocation, "
                             f"use command {provider} ... (no ai-sub account routing or handoffs).") from None

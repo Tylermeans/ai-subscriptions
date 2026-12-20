@@ -399,8 +399,13 @@ class Console:
         adapter, outcome, safe = None, "error", True
         try:
             candidates = account_candidates(self.store, self.preferred, self.attempted)
+            allowed = self.conversation.read().get("allowed_accounts")
             if self.explicit_account:
                 candidates = [p for p in candidates if app.profile_key(p) == self.preferred]
+            elif allowed is not None:
+                # A run limited with --stay / --accounts: automatic selection keeps to those accounts. Choosing an
+                # account yourself (accounts, then a name) is not limited.
+                candidates = [p for p in candidates if app.profile_key(p) in allowed]
             profile = None
             for candidate in candidates:
                 if self.stopping.is_set():
@@ -421,6 +426,10 @@ class Console:
                 break
             if not profile:
                 outcome = "no account available"
+                if allowed is not None and not self.explicit_account:
+                    self.events.put(("notice", "No account in this conversation's limit (" + ", ".join(allowed) + ") can start. "
+                                     "Type accounts to choose one yourself. Your work is saved."))
+                    return
                 self.events.put(("notice", "No usable account could start. Type accounts to choose one or auto for automatic selection. Your work is saved."))
                 return
             if self.stopping.is_set():

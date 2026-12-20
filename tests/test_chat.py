@@ -505,6 +505,30 @@ record('exited ' + account)
         if not all_exhausted:
             self.assertEqual((self.root / "continued.txt").read_text(), target)
 
+    def test_a_limited_conversation_never_rotates_outside_its_accounts(self):
+        fake = self.fake_cli("claude/one")
+        self.conversation.update(allowed_accounts=["claude/one"])
+        self.console.preferred, self.console.explicit_account = "claude/one", False
+        with patch.object(app, "binary", return_value=str(fake)), patch.object(app, "identity"), \
+                patch.object(app, "refresh"):
+            self.console.submit("Fix the bug. Do not deploy")
+            self.drive()
+        order = (self.root / "order.txt").read_text().splitlines()
+        self.assertEqual(order, ["started claude/one", "exited claude/one"])
+        self.assertEqual(self.conversation.read()["status"], "no account available")
+        self.assertTrue(any("this conversation's limit (claude/one)" in line for line in self.output))
+
+    def test_recovering_a_limited_run_keeps_its_limit(self):
+        run = handoff.Run.create(self.store, "claude", self.root, "Do not deploy")
+        run.begin(self.claude)
+        with run.edit() as state:
+            state["allowed_profiles"] = ["claude/one"]
+        saved = save_run(self.store, run.directory.name)
+        self.assertEqual(saved.read()["allowed_accounts"], ["claude/one"])
+        plain = handoff.Run.create(self.store, "claude", self.root, "Do not deploy")
+        plain.begin(self.claude)
+        self.assertNotIn("allowed_accounts", save_run(self.store, plain.directory.name).read())
+
     def test_claude_exhaustion_continues_in_codex_without_outgoing_model_checkpoint(self):
         self.exercise_rotation("claude/one")
 
