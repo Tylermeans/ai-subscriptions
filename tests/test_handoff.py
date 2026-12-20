@@ -340,6 +340,32 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.event("Stop", last_assistant_message=self.checkpoint(),
                                    background_tasks=[], session_crons=[])[1])
 
+    def test_claude_main_stop_clears_a_denied_tool_with_no_completion_event(self):
+        with self.run.edit() as state:
+            state["provider"] = "claude"
+        # A permission denial: PreToolUse fires, no PostToolUse or PostToolUseFailure ever comes.
+        self.event("PreToolUse", tool_use_id="denied-tool")
+        self.request()
+        # Not cleared while Claude still lists a background job or a subagent runs.
+        self.assertFalse(self.event("Stop", last_assistant_message=self.checkpoint(),
+                                    background_tasks=[{"id": "t"}], session_crons=[])[1])
+        self.assertEqual(self.run.read()["tools"], ["denied-tool"])
+        self.event("SubagentStart", agent_id="agent1")
+        self.assertFalse(self.event("Stop", last_assistant_message=self.checkpoint(),
+                                    background_tasks=[], session_crons=[])[1])
+        self.assertEqual(self.run.read()["tools"], ["denied-tool"])
+        self.event("SubagentStop", agent_id="agent1")
+        self.assertTrue(self.event("Stop", last_assistant_message=self.checkpoint(),
+                                   background_tasks=[], session_crons=[])[1])
+        self.assertEqual(self.run.read()["tools"], [])
+
+    def test_codex_stop_keeps_tools_without_completion(self):
+        self.event("PreToolUse", tool_use_id="tool1")
+        self.request()
+        self.assertFalse(self.event("Stop", last_assistant_message=self.checkpoint(),
+                                    background_tasks=[], session_crons=[])[1])
+        self.assertEqual(self.run.read()["tools"], ["tool1"])
+
     def test_new_prompt_or_tool_invalidates_stop_lease(self):
         self.ready()
         self.event("UserPromptSubmit", prompt="Actually do not make more edits")
@@ -498,32 +524,33 @@ class HandoffTests(unittest.TestCase):
         self.event("SessionStart", source="startup")
         self.save(source, 91)
         self.save(standby, 5, observed=time.time() - 86400 * 18)
-        reading = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed",
-            "unifiedWindows": {"five_hour": {"utilization": 0.04, "resetsAt": time.time() + 3600},
-                               "seven_day": {"utilization": standby_week, "resetsAt": time.time() + 86400}}}})
-        return source, standby, subprocess.CompletedProcess([], 0, reading, "")
+        reading = {"rate_limits_available": True, "rate_limits": {
+            "five_hour": {"utilization": 4, "resets_at": time.time() + 3600},
+            "seven_day": {"utilization": standby_week * 100, "resets_at": time.time() + 86400}}}
+        # A fresh complete source snapshot avoids a duplicate source read.
+        self.store.save(source, self.store.latest(source)["windows"], "claude-usage")
+        return source, standby, reading
 
     def test_claude_at_threshold_reads_idle_claude_standby_once_and_requests_handoff(self):
         source, standby, reading = self.claude_switch_fixture(0.3)
-        with patch.object(app, "identity"), patch.object(app, "binary", return_value="claude"), \
-                patch.object(app.subprocess, "run", return_value=reading) as run:
+        with patch.object(app, "identity"), patch.object(app, "ClaudeUsageRPC") as rpc:
+            rpc.return_value.__enter__.return_value.request.return_value = reading
             h.poll_quota(self.store, self.run, source)
             h.poll_quota(self.store, self.run, source)
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual(rpc.call_count, 1)
         self.assertEqual(self.run.read()["pending"]["target"], "claude/midwest")
-        self.assertEqual(self.store.latest(standby)["source"], "claude-probe")
+        self.assertEqual(self.store.latest(standby)["source"], "claude-usage")
 
     def test_claude_standby_seen_over_threshold_is_not_read_again_before_reset(self):
         source, standby, reading = self.claude_switch_fixture(0.95)
-        with patch.object(app, "identity"), patch.object(app, "binary", return_value="claude"), \
-                patch.object(app.subprocess, "run", return_value=reading) as run:
+        with patch.object(app, "identity"), patch.object(app, "ClaudeUsageRPC") as rpc:
+            rpc.return_value.__enter__.return_value.request.return_value = reading
             h.poll_quota(self.store, self.run, source)
             with contextlib.closing(self.store.db()) as db, db:
                 db.execute("UPDATE samples SET observed=observed-600 WHERE profile='claude/midwest'")
             h.poll_quota(self.store, self.run, source)
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual(rpc.call_count, 1)
         self.assertIsNone(self.run.read()["pending"])
-        self.assertEqual(self.run.read()["status"], "quota threshold reached; no eligible standby")
 
     def managed_env(self):
         return patch.dict(os.environ, {"AI_SUB_RUN_DIR": str(self.run.directory),

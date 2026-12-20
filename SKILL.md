@@ -71,12 +71,20 @@ interactive `claude` / `codex` commands through `ai-sub run` with the selected
 profile. Setup is once per machine; already-open shells can source `native.zsh`
 once or open a new terminal. `--no-native` and `--project` skip persistence.
 See [shell setup](README.md#use-plain-claude-or-codex).
-Interactive `claude login` and `claude auth login` sign into the selected profile
-without requiring an existing login or entering handoff supervision. The profile's
-email is pre-filled and verified afterward; add a separate profile for another
-email. Interactive `claude auth status` and `claude auth logout` use that same
-selected profile. Use `ai-sub login claude NAME` to sign into a specific profile.
-`ai-sub claude ...` / `ai-sub codex ...` behave like the plain commands, and
+Interactive `claude login` and `claude auth login` show a local account picker
+when several profiles exist. `claude login NAME` / `ai-sub login claude NAME`
+select one directly. The profile's email is pre-filled and verified afterward;
+successful explicit login selects that profile for subsequent plain `claude`
+starts. Failed login leaves the selection unchanged. An `--email` matching one
+registered profile selects it directly. Login and logout require no model quota.
+Interactive `claude auth status`, `claude logout` and `claude auth logout` use
+the selected profile.
+`ai-sub logout PROVIDER NAME` signs out the named profile locally, without a
+model call or a successful identity check, even when quota is exhausted.
+`ai-sub claude NAME` / `ai-sub codex NAME` open the named profile, with its own
+login retry. Unknown names fail before accessing the default account. Use `--`
+to pass a literal one-word task instead of an account name. Native administrative
+commands and quoted multiword prompts retain their usual routing, and
 `ai-sub claude login [NAME]` equals `ai-sub login claude [NAME]`. An interactive
 start whose profile is signed out or signed into another account starts that
 profile's sign-in, verifies the email, then continues; a failed sign-in stops.
@@ -107,17 +115,19 @@ chat replies, usage database, or shell arguments.
   from the checkout in the user's regular terminal, then reload VS Code. The
   right-hand status-bar item opens the full chart. It displays local usage;
   native VS Code agent extensions are not supervised by it.
-- `ai-sub status --refresh` fetches Codex limits using `account/rateLimits/read`.
-- Claude limits arrive through the official status-line payload when launched
-  with `ai-sub run claude NAME`, after a model response. `--refresh` does not make
-  a paid model request or pretend to refresh an idle Claude account. Only a
-  managed session at its handoff threshold reads idle Claude standbys, with one
-  minimal headless Haiku request per account at most every 3 minutes.
+- `ai-sub status --refresh` fetches Codex limits using `account/rateLimits/read`
+  and Claude limits using the native `get_usage` control request. Neither sends
+  a model prompt. Claude reads are shared across sessions and paced to once per
+  minute per account. Only normalized quota fields are retained.
+- Claude's full usage report includes model-specific limits. An explicit null
+  five-hour window in that report supports plans without that limit; an omitted
+  window in a stream/status-line update remains unknown. Partial status-line
+  updates retain a recent full report's scoped limits and original timestamp.
 - `ai-sub watch --interval 240` monitors in a terminal. The global installer can
   also set up a 4-minute macOS background sampler; see the installation README.
 - `ai-sub history --days 7` shows recorded observations, with up to 90 days retained.
 - `ai-sub recommend PROVIDER --refresh` ranks accounts with complete, fresh
-  short-window and weekly limits. It never changes the selected account.
+  applicable quota windows. It never changes the selected account.
 
 Use the provider's reset timestamp, not a calendar-week assumption. Unknown,
 expired, or older-than-5-minute data is not evidence of available quota. Preserve
@@ -151,7 +161,14 @@ A managed session requests a checkpoint when fresh quota reaches its threshold
 and another verified account has fresh, complete capacity. Same-provider accounts
 are preferred. The person can also move a managed session at any time with
 `/account` in Claude or `ai-sub switch PROVIDER/NAME` from that session's shell;
-the target must be a different verified account that is not blocked. To allow Codex → Claude, explicitly configure
+the target must ultimately be a different verified account that is not blocked.
+If the source has exhausted quota or the target needs login, the picker queues
+a local switch and asks the user to type `/exit`. After the native child exits,
+the supervisor saves the transcript locally, signs into only the selected profile
+if needed, verifies identity/capacity, and reopens with a recap-only prompt. It
+does not invent a checkpoint or automatically replay work. Older running
+supervisors need a restart; the picker gives full shell commands instead of
+queueing work they cannot handle. To allow Codex → Claude, explicitly configure
 `ai-sub auto on codex --fallback claude/NAME`; only that Claude profile is eligible.
 Use `--clear-fallback` with `auto on codex` to remove it. No reverse transfer is
 implemented. Codex must use workspace-write and on-request for this move; Claude

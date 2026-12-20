@@ -34,13 +34,10 @@ ROUTING_ENV = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK
 SESSION_ENV = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT",
                "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
                "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_PID")
-# An idle Claude account reports quota only in the rate_limit_event that follows a response.
-# This is the smallest such request: no tools, MCP servers, settings files or saved session.
-PROBE_ARGS = ("-p", "Reply with OK.", "--output-format", "stream-json", "--verbose", "--model", "haiku",
-              "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
-              "--system-prompt", "Reply with OK.")
-# Renew a standby reading before handoff checks, which require it under FRESH_SECONDS old.
-PROBE_REFRESH_SECONDS = FRESH_SECONDS - 120
+# Claude's control protocol can read subscription usage without a model turn.
+PROBE_ARGS = ("-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+              "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence")
+PROBE_REFRESH_SECONDS = 60
 
 
 class UserError(Exception):
@@ -306,6 +303,53 @@ class CodexRPC:
         self.process.stdout.close()
 
 
+class ClaudeUsageRPC(CodexRPC):
+    """Native get_usage control requests only; never send a user/model message."""
+    def __init__(self, store, profile):
+        self.messages = queue.Queue()
+        self.counter = 0
+        env = cli_env(store, profile)
+        for key in SESSION_ENV:
+            env.pop(key, None)
+        self.process = subprocess.Popen([binary("claude"), *PROBE_ARGS],
+            cwd=private_dir(store.home / "probe"), env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def request(self, method, params=None, timeout=25):
+        self.counter += 1
+        identifier = str(self.counter)
+        self.send({"type": "control_request", "request_id": identifier,
+                   "request": {"subtype": method, **(params or {})}})
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                message = self.messages.get(timeout=max(.01, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if message is None:
+                raise UserError("Claude usage reader stopped. Check CLI login and filesystem access.")
+            if not isinstance(message, dict):
+                continue
+            if message.get("type") == "control_request":
+                self.send({"type": "control_response", "response": {"subtype": "error",
+                    "request_id": message.get("request_id"), "error": "Usage reader does not run tools or hooks."}})
+            response = message.get("response") or {}
+            if message.get("type") == "control_response" and response.get("request_id") == identifier:
+                if response.get("subtype") != "success" or not isinstance(response.get("response"), dict):
+                    raise UserError("Claude usage read unavailable. Update Claude Code and check sign-in.")
+                return response["response"]
+        raise UserError("Claude usage request timed out; no quota estimate was recorded.")
+
+    def __enter__(self):
+        try:
+            self.request("initialize")
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+
 def identity(store, profile, rpc=None):
     login_command = f'ai-sub login {profile["provider"]} {profile["name"]}'
     if profile["provider"] == "codex":
@@ -339,7 +383,9 @@ def identity(store, profile, rpc=None):
     if expected and not result["email"]:
         raise UserError("The CLI did not report its account email, so the selected identity could not be verified.")
     if expected and (result["email"] or "").casefold() != expected.casefold():
-        raise LoginNeeded("The signed-in email does not match this profile. Reauthenticate the correct account.", profile)
+        raise LoginNeeded("The signed-in email does not match this profile. "
+            f'{profile_key(profile)} expects {clean_text(expected)}; the CLI reports '
+            f'{clean_text(result["email"] or "no email")}. Run: {login_command}', profile)
     with store.edit() as config:
         p = config["profiles"][profile_key(profile)]
         p["verified_email"] = result["email"]
@@ -424,39 +470,104 @@ def probe_windows(stream):
     return windows, blocked
 
 
+def usage_windows(payload):
+    """Normalize a full native usage snapshot, including explicitly absent windows.
+
+    Unlike stream/status-line updates, an explicit null five_hour in get_usage
+    is a plan without that window. Missing keys are still incomplete data.
+    """
+    limits = payload.get("rate_limits")
+    if (payload.get("rate_limits_available") is not True or not isinstance(limits, dict)
+            or not {"five_hour", "seven_day"} <= limits.keys()):
+        raise UserError("Claude returned incomplete subscription usage.")
+    windows, blocked = [], False
+
+    def append(label, value, minutes, percent="utilization", precise="utilization_precise"):
+        if not isinstance(value, dict):
+            raise UserError("Claude returned an invalid usage window.")
+        reset = value.get("resets_at")
+        if isinstance(reset, str):
+            try:
+                parsed = dt.datetime.fromisoformat(reset.replace("Z", "+00:00"))
+                reset = parsed.timestamp() if parsed.tzinfo else None
+            except ValueError:
+                reset = None
+        used = value.get(precise)
+        normalized = window(label, used if number(used) else value.get(percent), reset, minutes)
+        if not normalized or normalized["reset"] is None:
+            raise UserError("Claude returned an incomplete usage window.")
+        windows.append(normalized)
+
+    for label, value in limits.items():
+        if (label in ("five_hour", "seven_day")
+                or label.startswith("seven_day_") and label != "seven_day_breakdown"):
+            if value is not None:
+                append(label, value, 300 if label == "five_hour" else 10080)
+                blocked |= bool(value.get("locked_reason"))
+    # Newer plans put model-specific limits only in limits[] / model_scoped.
+    rows = limits.get("limits", [])
+    if not isinstance(rows, list):
+        raise UserError("Claude returned invalid scoped usage.")
+    for index, value in enumerate(rows):
+        if not isinstance(value, dict):
+            raise UserError("Claude returned invalid scoped usage.")
+        if value.get("kind") == "weekly_all" and limits.get("seven_day") is not None:
+            continue
+        scope = value.get("scope") or {}
+        name = (scope.get("model") or {}).get("display_name") if isinstance(scope, dict) else None
+        append(f'{value.get("kind", "limit")}/{name or index}', value,
+               10080 if value.get("group") == "weekly" else None, "percent", "percent_precise")
+    scoped = limits.get("model_scoped", [])
+    if not isinstance(scoped, list):
+        raise UserError("Claude returned invalid scoped usage.")
+    for index, value in enumerate(scoped):
+        name = value.get("display_name") if isinstance(value, dict) else None
+        append(f'seven_day/{name or "model-" + str(index)}', value, 10080)
+        # Some releases expose the same model window in both arrays.
+        if any(all(w[key] == windows[-1][key] for key in ("used", "reset", "minutes"))
+               for w in windows[:-1]):
+            windows.pop()
+    extra = limits.get("extra_usage") or {}
+    if isinstance(extra, dict):
+        blocked |= extra.get("spend_limit_reached") is True
+    if not windows or not any(w["minutes"] == 10080 for w in windows):
+        raise UserError("Claude returned no weekly subscription usage.")
+    return windows, True if blocked else None
+
+
+def complete_quota(sample):
+    windows = (sample or {}).get("windows", [])
+    return bool(windows and (sample.get("source") == "claude-usage" or (
+        any(w["minutes"] == 10080 for w in windows)
+        and any(w["minutes"] and w["minutes"] < 10080 for w in windows))))
+
+
 def probe(store, profile):
     folder = private_dir(store.home / "probe")
     lock = os.open(folder / f'{profile["provider"]}-{profile["name"]}.lock', os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(lock, "w") as stream:
-        # Sessions that reach the threshold together share one request per account.
+        # Concurrent sessions share one native usage read per minute per account.
         fcntl.flock(stream, fcntl.LOCK_EX)
         previous = store.latest(profile)
         if (previous and 0 <= time.time() - previous["observed"] < PROBE_REFRESH_SECONDS
-                and (freshness(previous) == "fresh" or previous["source"] == "claude-probe")):
+                and previous["source"] == "claude-usage"):
             return  # A recent reading, or a failed request that is not retried yet.
         try:
             identity(store, profile)
-            env = cli_env(store, profile)
-            for key in SESSION_ENV:
-                env.pop(key, None)
-            proc = subprocess.run([binary("claude"), *PROBE_ARGS], cwd=folder, env=env,
-                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
-            windows, blocked = probe_windows(proc.stdout)
-            error = None if windows else "Headless Claude request reported no subscription quota."
-        except (UserError, OSError, subprocess.SubprocessError) as exc:
+            with ClaudeUsageRPC(store, profile) as rpc:
+                windows, blocked = usage_windows(rpc.request("get_usage", {"skip_behaviors": True}))
+            error = None
+        except (UserError, OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
             windows, blocked = [], None
             error = str(exc) if isinstance(exc, UserError) else "Claude CLI quota check failed."
         if blocked is None and previous and previous.get("blocked"):
             blocked = True
-        store.save(profile, windows, "claude-probe", blocked, error)
+        store.save(profile, windows, "claude-usage", blocked, error)
 
 
 def refresh(store, profile, standby=False):
     if profile["provider"] == "claude":
-        # Official status-line events supply observations during active Claude sessions.
-        # An idle standby has none, so a handoff decision reads it with one headless request.
-        if standby:
-            probe(store, profile)
+        probe(store, profile)
         return
     try:
         with CodexRPC(store, profile) as rpc:
@@ -494,6 +605,15 @@ def statusline(store, profile, raw):
         payload = json.loads(raw)
         windows = claude_windows(payload)
         previous = store.latest(profile)
+        if previous and previous["source"] == "claude-usage" and freshness(previous) == "fresh":
+            # Keep full-plan/scoped coverage without pretending its observation is
+            # newer. Live percentages can rise while the next native read is due.
+            merged = {w["label"]: w for w in previous["windows"]}
+            merged.update({w["label"]: w for w in windows})
+            if list(merged.values()) != previous["windows"]:
+                store.save(profile, list(merged.values()), "claude-usage", previous["blocked"],
+                           observed=previous["observed"])
+            return " | ".join([head] + [statusline_window(w) for w in merged.values()])
         # Limit log frequency while retaining changes, including windows disappearing.
         if not previous or windows != previous["windows"] or time.time() - previous["observed"] >= 60:
             store.save(profile, windows, "claude-statusline",
@@ -566,10 +686,7 @@ def recommend(store, profiles):
         if freshness(sample) != "fresh" or sample.get("blocked"):
             continue
         windows = sample["windows"]
-        # Require both the short and weekly windows; missing data is not spare quota.
-        if not any(w["minutes"] == 10080 for w in windows):
-            continue
-        if not any(w["minutes"] and w["minutes"] < 10080 for w in windows):
+        if not complete_quota(sample):
             continue
         available = min(100 - w["used"] for w in windows)
         if available > 0:
@@ -593,6 +710,54 @@ def chrome_open(url, chrome_profile=None):
                          start_new_session=True)
     else:
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def login_profile(store, provider, name=None, email=None):
+    """Choose a login locally before starting OAuth; names never fall back to the default."""
+    if name is not None:
+        return store.profile(provider, name)
+    profiles = chosen_profiles(store, provider)
+    if email:
+        matches = [p for p in profiles if email.casefold() == (
+            p.get("email") or p.get("verified_email") or "").casefold()]
+        if len(matches) != 1:
+            raise UserError("That email does not identify one registered profile. "
+                            f"Use ai-sub list, then ai-sub login {provider} NAME.")
+        return matches[0]
+    if not profiles:
+        raise UserError(f"No registered {provider} accounts. Run ai-sub add {provider} NAME --email ADDRESS.")
+    if len(profiles) == 1:
+        return profiles[0]
+    if not sys.stdin.isatty():
+        raise UserError(f"Choose an account explicitly: ai-sub login {provider} NAME")
+    default = store.config()["defaults"].get(provider)
+    default_number = next((i for i, p in enumerate(profiles, 1) if p["name"] == default), 1)
+    print("Choose the account to sign in (number, name, or email):", flush=True)
+    for i, profile in enumerate(profiles, 1):
+        email = profile.get("email") or profile.get("verified_email") or "email not set"
+        print(f'{i}. {profile["name"]} — {clean_text(email)}', flush=True)
+    try:
+        choice = input(f"Account [{default_number}], or q to cancel: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        raise UserError("Login cancelled; no account changed.") from None
+    if choice.casefold() in ("q", "quit", "cancel"):
+        raise UserError("Login cancelled; no account changed.")
+    if not choice:
+        return profiles[default_number - 1]
+    if choice.isdigit() and 1 <= int(choice) <= len(profiles):
+        return profiles[int(choice) - 1]
+    matches = [p for p in profiles if choice.casefold() in (
+        p["name"].casefold(), profile_key(p).casefold(),
+        (p.get("email") or p.get("verified_email") or "").casefold())]
+    if len(matches) != 1:
+        raise UserError("Account choice was not recognized; no login started.")
+    return matches[0]
+
+
+def select_profile(store, profile):
+    with store.edit() as config:
+        config["defaults"][profile["provider"]] = profile["name"]
+    print(f'Next {profile["provider"]} session uses {profile["name"]}.', flush=True)
 
 
 def login(store, profile, extra=()):
@@ -626,13 +791,16 @@ def login(store, profile, extra=()):
     pending = private_dir(store.home / "pending") / (profile_key(profile).replace("/", "-") + ".json")
     write_json(pending, {"profile": profile_key(profile), "started": time.time(),
                          "email": profile.get("email"), "inbox": profile.get("inbox")})
-    print(f"Signing in {profile_key(profile)}. Use the account associated with this profile.", flush=True)
+    expected = profile.get("email") or profile.get("verified_email")
+    who = f" ({clean_text(expected)})" if expected else ""
+    print(f"Signing in {profile_key(profile)}{who}. Choose this account in the browser.", flush=True)
     print("Chrome opens through BROWSER when the CLI honors it; otherwise open the CLI link in Chrome.", flush=True)
     try:
         result = subprocess.run(command, env=cli_env(store, profile))
         if result.returncode:
             raise UserError("Login did not complete. Existing sessions were not logged out.")
         account = identity(store, profile)
+        store.save(profile, [], "configuration", error="Sign-in verified; refresh usage for this account.")
         print(f'Verified {clean_text(account.get("email") or "subscription account")}.')
     finally:
         pending.unlink(missing_ok=True)
@@ -714,6 +882,7 @@ COMMAND_HELP = {
     "list": "List saved accounts; * marks the one new sessions use",
     "use": "Choose the account new sessions use",
     "login": "Sign in to an account with the official CLI login",
+    "logout": "Sign out locally with the official CLI; no model quota needed",
     "verify": "Check an account's sign-in and expected email",
     "inbox": "Open the account's saved inbox in Chrome",
     "usage-page": "Open the provider's usage page in the account's Chrome profile",
@@ -749,7 +918,7 @@ def parser():
         if action == "add":
             s.add_argument("--current", action="store_true", help="Register current login without copying credentials")
     sub.add_parser("list", help=COMMAND_HELP["list"])
-    for action in ("use", "login", "verify", "inbox", "usage-page", "reauth-info"):
+    for action in ("use", "login", "logout", "verify", "inbox", "usage-page", "reauth-info"):
         s = sub.add_parser(action, help=COMMAND_HELP[action])
         s.add_argument("provider", choices=PROVIDERS)
         s.add_argument("name", nargs="?")
@@ -804,11 +973,18 @@ def main(argv=None):
     if not argv:
         argv = ["chat"]
     if argv and argv[0] in PROVIDERS:
-        # `ai-sub claude ...` is the same as typing `claude ...` with shell
-        # integration; `ai-sub claude login [NAME]` signs a profile in.
-        if argv[1:2] == ["login"] and not any(arg.startswith("-") for arg in argv[2:]):
-            argv = ["login", argv[0], *argv[2:]]
+        # Provider shortcuts accept a profile name. Never silently turn a name
+        # (or typo) into a prompt on the default account. -- explicitly starts a
+        # prompt; ordinary native shell commands keep their native semantics.
+        if argv[1:2] in (["login"], ["logout"]) and not any(arg.startswith("-") for arg in argv[2:]):
+            argv = [argv[1], argv[0], *argv[2:]]
         else:
+            from native_shell import COMMANDS, launch
+            first = argv[1] if len(argv) > 1 else ""
+            if (first and not first.startswith("-") and not any(c.isspace() for c in first)
+                    and first not in COMMANDS[argv[0]] | {"login", "logout"}):
+                profile = Store().profile(argv[0], first)
+                return launch(argv[0], argv[2:], name=profile["name"])
             argv = ["native", argv[0], "--", *argv[1:]]
     args = parser().parse_args(argv)
     if args.command in ("run", "native"):
@@ -908,7 +1084,18 @@ def main(argv=None):
             print(f'Recorded {EXTENSIONS[args.provider]} in Chrome profile '
                   f'{profile.get("chrome_profile") or "Default"} as {profile_key(profile)}.')
     elif action == "login":
-        login(store, store.profile(args.provider, args.name))
+        profile = login_profile(store, args.provider, args.name)
+        login(store, profile)
+        select_profile(store, profile)
+    elif action == "logout":
+        profile = store.profile(args.provider, args.name)
+        command = [binary(args.provider), *(["auth"] if args.provider == "claude" else []), "logout"]
+        result = subprocess.run(command, env=cli_env(store, profile))
+        if result.returncode == 0:
+            with store.edit() as config:
+                config["profiles"][profile_key(profile)].update(verified_email=None, verified_at=None)
+            store.save(profile, [], "configuration", error="Signed out; sign in before using this profile.")
+        return result.returncode
     elif action == "verify":
         print(json.dumps(identity(store, store.profile(args.provider, args.name)), indent=2))
     elif action in ("inbox", "usage-page", "reauth-info"):

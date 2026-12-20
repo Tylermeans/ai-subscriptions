@@ -85,7 +85,7 @@ Swap `claude` for `codex` in any of these. `ai-sub --help` lists every command.
 | What you want | Command |
 |---|---|
 | See your accounts (`*` marks the selected one) | `ai-sub list` |
-| See usage for every account | `ai-sub status` (add `--refresh` to re-read Codex) |
+| See usage for every account | `ai-sub status` (add `--refresh` to re-read both providers) |
 | Open the usage chart | `ai-sub dashboard` |
 | Pick the account new sessions use | `ai-sub use claude NAME` |
 | Start a session | `claude` or `codex` (same as `ai-sub run claude` / `ai-sub run codex`) |
@@ -195,15 +195,16 @@ the display never changes a measurement's observation time.
 
 The display rereads local observations every **15 seconds**. This does not
 fetch fresh provider limits. Use **AI Subscriptions: Fetch Codex Usage** in the
-chart or Command Palette for a live Codex check. For Claude, start a session
-with `ai-sub run claude ACCOUNT`; quota appears after a response when its CLI
-supplies that data. Idle Claude data becomes stale after 5 minutes.
+chart or Command Palette for a live Codex check. For Claude, use
+`ai-sub status claude --refresh`. This reads native usage without a model request,
+including separate model limits and plans with only a weekly window.
 
 To keep Codex readings current, enable the four-minute background sampler with
 `python3 install.py --background`. Rerun this after updating an older installation
 that used a 15-minute schedule. Provider/network failures and computer sleep can
-delay collection; the five-minute freshness limit still applies. Claude requires
-new active-session quota reports and cannot be kept fresh by the sampler alone.
+delay collection; the five-minute freshness limit still applies. The background
+sampler remains Codex-only; managed Claude sessions and explicit refresh collect
+Claude usage.
 
 If VS Code cannot locate the command, set `aiSubscriptions.executablePath` in
 **User settings** to the absolute path of your installed `ai-sub`. Set
@@ -339,13 +340,22 @@ unsupported managed options produce a visible error rather than silently
 disabling supervision.
 
 Interactive `claude login` (an ai-sub alias for `claude auth login`) and
-`claude auth login` run the official subscription login for the selected profile,
-even when it is logged out or automatic handoffs are enabled. Login pre-fills
+`claude auth login` show a local account picker when several profiles exist.
+Use `claude login NAME` to choose directly. These commands run the official
+subscription login even when quota is exhausted. Login pre-fills
 the profile's email and verifies it after sign-in. `--email` must match the
 profile; use [Add another account](#add-another-account) for a different email.
-`--sso` is also supported. Interactive `claude auth status` and `claude auth logout`
-use that same profile. `ai-sub login claude NAME` signs into a named profile
-directly, without changing the selection.
+`--sso` is also supported. Interactive `claude auth status`, `claude logout` and `claude auth logout`
+use the selected profile. A successful explicit login selects that profile for
+subsequent plain `claude` starts; a failed login leaves the selection unchanged.
+`ai-sub claude NAME` also opens a named profile directly, including its own login
+if needed. Unknown names never become prompts on the default account. Use
+`ai-sub claude -- TASK` for a literal one-word task.
+
+At an exhausted limit, exit to the shell and run `ai-sub logout claude NAME`
+to sign out a specific profile. This local command needs no model response or
+identity verification. `claude logout` is also routed to native `auth logout`
+instead of being submitted as a chat prompt.
 
 Headless calls (`claude -p`, `codex exec`, redirected input/output) and other native
 administration commands pass through with their existing environment. Foreman
@@ -450,13 +460,12 @@ desktop, extension or background-worker sessions. The VS Code indicator displays
 usage but does not supervise native Claude/Codex extensions.
 
 No eligible standby, stale data, an unsafe checkpoint or an account that exhausts
-quota before checkpointing can prevent automatic continuation. **Idle Claude
-standbys are read only when a handoff needs one:** once a session reaches its
-threshold, ai-sub sends each idle Claude standby one minimal headless request
-(Haiku, no tools, MCP servers, settings files or saved session) and keeps only
-the quota from the CLI's `rate_limit_event`. It verifies the account first, reads
-each account at most every 3 minutes while the handoff waits, and skips an
-account already at the threshold until its reset. Same-provider switching is the default;
+quota before checkpointing can prevent automatic continuation. Claude usage is
+read through native `get_usage` control requests without sending a model prompt.
+Reads include model-specific limits and distinguish an explicitly absent
+five-hour limit from missing data. They verify identity first, share one read
+per account per minute, and skip a standby already at the threshold until its
+reset. Same-provider switching is the default;
 Codex → Claude requires the explicit fallback below. Claude → Codex is not yet
 supported. See
 [handoff setup and recovery](references/handoff.md) for full details.
@@ -500,17 +509,23 @@ Claude Code mod from `claude-plugin/ai-sub-accounts`:
   The new session opens by reading the note and recapping where you left off, then
   continues unfinished work, or waits for you if it was waiting. A band above the
   prompt shows the pending switch and a Cancel button.
+- If the source is exhausted or the chosen account needs sign-in, the picker
+  asks you to type `/exit`. Once the native process exits, ai-sub saves its
+  transcript locally, signs into the chosen profile if needed, then reopens with
+  a recap. It needs no response from the exhausted model. The replacement waits
+  for your direction before changing files or continuing the task.
 
 A manual switch needs no usage threshold, but the target must be a different,
-verified account that is not blocked or exhausted. Sessions started before this
-version keep their old supervisor; restart them to get the picker.
+verified account that is not blocked or exhausted before replacement launch.
+Sessions started before this version keep their old supervisor; restart them
+to enable local switching after exit. Old sessions show complete repair commands.
 
 Working in another directory or an agent worktree does not disable switching.
 The replacement starts in the session's original launch directory; handoff notes
 carry the paths for work elsewhere. The old `Session directory changed` fault
 recovers on the next lifecycle hook or `/account` switch request without a restart.
-If quota has already run out before a checkpoint was saved, recovery still needs
-the [rate-limit recovery steps](#automatic-handoffs).
+If quota has already run out, `/account NAME` uses the local exit-and-recap flow
+above; older supervisors need the [rate-limit recovery steps](#automatic-handoffs).
 
 ## Codex → Claude fallback
 
@@ -571,7 +586,7 @@ Run these in another terminal while your agent works:
 | --- | --- |
 | `ai-sub dashboard` | Open the graphical usage chart |
 | `ai-sub status` | Latest saved account measurements and freshness |
-| `ai-sub status --refresh` | Fetch Codex limits, then show all saved measurements |
+| `ai-sub status --refresh` | Fetch native Codex and Claude limits without model calls |
 | `ai-sub status claude` | Saved Claude usage, including unknown/stale data |
 | `ai-sub watch --interval 240` | Repeated terminal reports and Codex refreshes |
 | `ai-sub sessions` | Managed runs, handoff status and saved checkpoint paths |
@@ -621,8 +636,8 @@ may contain confidential project context; do not put secrets in them.
 | An account is listed but cannot launch | Run `ai-sub verify PROVIDER NAME`, then `ai-sub login PROVIDER NAME` if needed. Registration alone is not authentication. |
 | Claude needs login while automatic handoffs are on | Run `claude login` or `ai-sub login claude NAME` in your terminal. Login works before handoff and identity checks. Use `claude auth status` to check the selected profile. |
 | Login cannot start its OAuth callback server | Run `ai-sub login PROVIDER NAME` in your regular Mac terminal outside the agent sandbox. |
-| Claude usage is unknown or stale | Launch that profile with `ai-sub run claude NAME`. A response can supply quota; `--refresh` does not fetch idle Claude usage. A handoff reads an idle standby itself when it needs one. |
-| Status shows `claude-probe` with "signed-in email does not match" | That profile is signed in to a different account than registered. Run `ai-sub login claude NAME` in your regular terminal and approve the intended account in the browser. |
+| Claude usage is unknown or stale | Run `ai-sub status claude NAME --refresh`. Reads are shared for one minute; unsupported or incomplete native responses remain unknown. |
+| Status shows "signed-in email does not match" | That profile is signed in to a different account than registered. Run `ai-sub login claude NAME` in your regular terminal and approve the intended account in the browser. |
 | Claude keeps retrying a weekly limit | Cancel the retry, exit to your shell, then launch an available profile explicitly. A failed turn cannot create the task checkpoint needed for a safe mid-session handoff. |
 | Auto is on but no switch occurs | Check `ai-sub sessions` and `ai-sub status`. A fresh eligible standby, trusted hooks and a safe checkpoint are all required. |
 | Only a weekly window appears | The chart shows it accurately, but current standby selection also requires a short window. Missing is not zero. |

@@ -19,14 +19,12 @@ def snapshot(store):
         sample = store.latest(profile)
         fresh = app.freshness(sample)
         windows = sample["windows"] if sample else []
-        short = any(w.get("minutes") and w["minutes"] < 10080 for w in windows)
-        weekly = any(w.get("minutes") == 10080 for w in windows)
         if sample and sample.get("blocked"):
             capacity = "Provider reports a usage block"
         elif fresh != "fresh":
             capacity = "Fresh usage needed for automatic selection"
-        elif not short or not weekly:
-            capacity = "Both short-window and weekly data are required for automatic selection"
+        elif not app.complete_quota(sample):
+            capacity = "Complete applicable quota data is required for automatic selection"
         elif not profile.get("verified_email"):
             capacity = "Verify this account before automatic selection"
         elif any(w["used"] >= policy(store, profile["provider"])["threshold"] for w in windows):

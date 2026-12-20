@@ -30,7 +30,7 @@ class DashboardTests(unittest.TestCase):
             refresh.assert_not_called()
         self.assertEqual(len(data["profiles"][0]["sample"]["windows"]), 1)
         self.assertEqual(data["profiles"][0]["sample"]["windows"][0]["used"], 4)
-        self.assertIn("Both short-window and weekly", data["profiles"][0]["capacity"])
+        self.assertIn("Complete applicable quota", data["profiles"][0]["capacity"])
         self.assertIsNone(data["profiles"][1]["sample"])
         self.assertEqual(data["profiles"][1]["freshness"], "unknown")
 

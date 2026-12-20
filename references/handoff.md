@@ -33,22 +33,20 @@ session databases, in-memory model state, or transcripts between accounts.
    handoff. It never bypasses trust. Claude applies its native workspace trust
    check to the injected settings overlay.
 
-4. Collect current quotas. `ai-sub status --refresh` reads Codex limits without
-   a model turn. Claude reports its limits after a response through the native
-   status line. When a managed session reaches its threshold, ai-sub reads each
-   idle Claude standby with one minimal headless request (`claude -p` on Haiku
-   with no tools, MCP servers, settings files or saved session) and stores only
-   the normalized windows of its `rate_limit_event`. Identity is verified first;
-   each account is read at most every 3 minutes while the handoff waits, the
-   target is reread before launch if needed, and an account already at the
-   threshold is skipped until its reset. `--refresh`, the dashboard and the
-   background sampler never make this request.
+4. Collect current quotas. `ai-sub status --refresh` reads Codex and Claude
+   limits without a model turn. Claude's native `get_usage` control request
+   reports full-plan and model-specific limits. Identity is verified first;
+   concurrent sessions share one read per account per minute. The target is
+   reread before launch if needed, and an account already at the threshold is
+   skipped until its reset. Unsupported or incomplete reports stay unknown.
 
-Fresh capacity requires both short-window and weekly data, valid future reset
+Fresh capacity requires complete applicable quota data, valid future reset
 times, a snapshot no older than 5 minutes, no provider block, and all reported
 windows below the configured threshold. A same-provider standby's verified email
 must differ from the outgoing account's. Missing or stale measurements prevent a handoff;
-the tool does not guess a standby account has reset.
+the tool does not guess a standby account has reset. Claude's full native report
+can explicitly mark its five-hour window absent; that weekly-only plan can
+qualify. Missing windows in stream/status-line updates cannot.
 
 Before the first CLI launch, the same eligibility rules select a standby when
 the requested account's fresh usage has already reached its threshold. The
@@ -80,7 +78,7 @@ the named Claude profile is considered next. Other Claude profiles are never
 selected implicitly, and Claude → Codex is not implemented. The same verified
 email is allowed across different providers. Identity checks and the complete,
 five-minute quota requirement apply to the Claude target. A weekly-only source
-Codex report can trigger a move; the target still needs both windows. The source
+Codex report can trigger a move; the target still needs complete applicable windows. The source
 provider's threshold governs target eligibility, including after process exit.
 
 Use `ai-sub auto on codex --clear-fallback` to remove the fallback without turning
@@ -211,6 +209,18 @@ adopted. Foreman's headless workers require their own integration; see
 [the checkpoint contract](foreman.md).
 
 ## Status and recovery
+
+Manual `/account` choices can recover locally when the source has exhausted its
+quota or the target needs sign-in. The command queues the chosen account and
+asks the person to type `/exit`; no checkpoint prompt is submitted. Only after
+the native child has exited does the supervisor save its transcript through
+the local recovery reader, run the chosen profile's official login if needed,
+verify identity and capacity, and open the replacement. Launch permissions are
+preserved. The replacement reads the saved context and recaps, then waits for
+fresh user direction; recovered logs do not prove background work finished.
+If login or validation fails, the saved conversation remains and the original
+task/resume arguments are not replayed. A supervisor started before this feature
+must be restarted; the picker prints the exact shell commands for that case.
 
 ```sh
 ai-sub auto status

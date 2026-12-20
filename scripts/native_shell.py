@@ -43,33 +43,44 @@ def passthrough(provider, extra):
     return False
 
 
-def launch(provider, extra):
+def launch(provider, extra, name=None):
     # Login must work before identity checks and handoff argument validation.
     # Use the same profile as interactive sessions, including for auth status
     # and logout; authenticating the native default home cannot repair it.
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    auth = extra[:1] in (["login"], ["auth"])
+    if provider == "claude" and extra[:1] == ["logout"]:
+        extra = ["auth", *extra]
+    auth = extra[:1] in (["login"], ["logout"], ["auth"])
     if provider == "claude" and interactive and auth:
-        extra = ["auth", *extra] if extra[0] == "login" else extra
+        extra = ["auth", *extra] if extra[0] in ("login", "logout") else extra
         if len(extra) > 1 and not any(arg in ("--help", "-h") for arg in extra):
             store = app.Store()
-            profile = store.profile(provider)
             if extra[1] == "login":
-                app.login(store, profile, extra=extra[2:])
+                options = extra[2:]
+                if options and not options[0].startswith("-"):
+                    name, options = options[0], options[1:]
+                parser = app.argparse.ArgumentParser(add_help=False)
+                parser.add_argument("--email")
+                selected, _ = parser.parse_known_args(options)
+                profile = app.login_profile(store, provider, name, selected.email)
+                app.login(store, profile, extra=options)
+                app.select_profile(store, profile)
                 return 0
+            profile = store.profile(provider, name)
             print(f'Using {app.profile_key(profile)} for Claude authentication.', file=sys.stderr, flush=True)
             command = [app.binary(provider), *extra]
             os.execvpe(command[0], command, app.cli_env(store, profile))
             return 0
-    if passthrough(provider, extra):
+    if name is None and passthrough(provider, extra):
         # No Store, login checks, environment cleanup, or hooks for native admin
         # commands and headless workers. Shell functions are invisible to which().
         command = [app.binary(provider), *extra]
         os.execvpe(command[0], command, dict(os.environ))
         return 0
+    run_args = ["run", provider, *([name] if name is not None else []), "--", *extra]
     try:
         try:
-            return app.main(["run", provider, "--", *extra])
+            return app.main(run_args)
         except app.LoginNeeded as exc:
             if not interactive:
                 raise
@@ -77,7 +88,7 @@ def launch(provider, extra):
             # continue, instead of sending the person off to another command.
             print(f"ai-sub: {exc}", file=sys.stderr, flush=True)
             app.login(app.Store(), exc.profile)
-            return app.main(["run", provider, "--", *extra])
+            return app.main(run_args)
     except app.UserError as exc:
         raise app.UserError(f"{exc}\nShell integration is active. For an unmanaged native invocation, "
                             f"use command {provider} ... (no ai-sub account routing or handoffs).") from None

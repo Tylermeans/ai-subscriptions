@@ -42,11 +42,23 @@ after a response, when available for that account. The prior **user** status-lin
 command is passed its original stdin and shown above the quota line. A
 project-specific or separately supplied status line is not composed; the
 launcher's explicit overlay wins. Print-only/noninteractive Claude invocations
-may not emit status-line updates. For handoff targets only, an idle account is
-read through `claude -p --output-format stream-json --verbose`, whose
-`rate_limit_event.rate_limit_info.unifiedWindows` reports `five_hour` and
-`seven_day` utilization (0–1) and `resetsAt`; `status: "rejected"` is a block.
-Verified against Claude Code 2.1.311 on 2026-11-04. All other output is discarded.
+may not emit status-line updates.
+
+Explicit refresh and managed monitoring use the CLI's experimental `get_usage`
+control request with `skip_behaviors: true`, after `initialize`, over
+`--input-format stream-json --output-format stream-json`. No user message or
+model request is sent. Tools, MCP servers, settings sources and session
+persistence are disabled. Identity is verified first, and a per-profile lock
+shares reads for 60 seconds, including failures. Unsupported or incomplete
+responses remain unknown, without falling back to a paid request.
+
+Verified against Claude Code 2.1.339 on 2026-12-10: `rate_limits` has explicit
+`five_hour` and `seven_day` keys, percent-valued `utilization` /
+`utilization_precise` and ISO `resets_at`. A null five-hour window explicitly
+means it does not apply. `limits[]` / `model_scoped` also carry model-specific
+quotas; all reported limits must qualify. Raw responses, session costs and
+account metadata are discarded. SDK stream events still use fractional
+`unifiedWindows` utilization; they do not prove a missing window is inapplicable.
 
 The collector intentionally does not use context-window percentages, local
 token estimates, or API-dollar totals as subscription quota. Status-line inputs

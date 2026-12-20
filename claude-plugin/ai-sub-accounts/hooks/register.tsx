@@ -32,11 +32,13 @@ function firstLine(text: string) {
 function shortError(error: string | null) {
   if (!error) return null
   if (error.includes('does not match')) return 'signed in to a different account'
+  if (error.includes('subscription login')) return 'sign in required'
   return error.length > 60 ? `${error.slice(0, 57)}...` : error
 }
 
 // Codex reports windows by slot name (codex/primary); their length says more.
 function windowLabel(label: string, minutes?: number | null) {
+  if (label.startsWith('weekly_scoped/') || label.startsWith('seven_day/')) return `${label.slice(label.indexOf('/') + 1)} 7d`
   if (SHORT[label] || !minutes) return label
   if (minutes % 1440 === 0) return `${minutes / 1440}d`
   return minutes % 60 === 0 ? `${minutes / 60}h` : label
@@ -83,7 +85,8 @@ async function load($: EngineInterface) {
   if (runDir) {
     try {
       const state = JSON.parse(await $.fs.read(`${runDir}/run.json`))
-      run = { status: String(state.status ?? ''), pending: state.pending?.target ?? null, fault: state.fault ?? null }
+      run = { status: String(state.status ?? ''), pending: state.pending?.target ?? null,
+              afterExit: Boolean(state.pending?.after_exit), fault: state.fault ?? null }
     } catch {
       run = null
     }
@@ -106,12 +109,17 @@ async function choose($: EngineInterface, key: string) {
     if (result.exitCode !== 0) {
       said = firstLine(result.stderr) || 'ai-sub refused the switch.'
     } else {
-      const out = JSON.parse(result.stdout) as { message: string; prompt: string }
+      const out = JSON.parse(result.stdout) as { message: string; prompt: string | null; exit_required?: boolean }
       said = out.message
-      await $.ui.close({ id: PANE })
-      $.ui.toast(said)
-      // A turn of its own once idle; the session's hooks turn it into the checkpoint.
-      void $.prompt.submit({ text: out.prompt })
+      if (out.prompt) {
+        await $.ui.close({ id: PANE })
+        $.ui.toast(said)
+        // A turn of its own once idle; the session's hooks turn it into the checkpoint.
+        void $.prompt.submit({ text: out.prompt })
+      } else if (out.exit_required) {
+        await $.ui.close({ id: PANE })
+        $.ui.toast(said)
+      }
     }
   } catch {
     said = 'ai-sub could not be run.'
@@ -163,7 +171,7 @@ export const register: Register = on => {
         title: 'Accounts',
         focus: true,
         closeOnEscape: true,
-        rows: snap.accounts.length + snap.others.length + 3,
+        rows: snap.accounts.length + snap.others.length + 7,
       })
 
       return {}
@@ -193,7 +201,9 @@ export const register: Register = on => {
 
     return (
       <Box>
-        <Text color="warning">Switching to {pending} once this session saves a checkpoint </Text>
+        <Text color="warning">{snap.run?.afterExit
+          ? `Type /exit to save this conversation and open ${pending}; no model response needed. `
+          : `Switching to ${pending} once this session saves a checkpoint `}</Text>
         <Button key="cancel-switch" label="Cancel" onPress={() => void cancel($)} />
       </Box>
     )

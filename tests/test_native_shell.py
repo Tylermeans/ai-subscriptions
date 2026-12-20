@@ -20,6 +20,41 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NativeShellTests(unittest.TestCase):
+    def test_provider_shortcut_selects_named_profile_and_retries_only_its_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = app.Store(Path(directory) / "state")
+            default = store.add("claude", "midwest", email="m@example.com")
+            chosen = store.add("claude", "tjm", email="t@example.com")
+            seen = []
+            def launch_run(store, profile, extra):
+                seen.append((profile["name"], list(extra)))
+                if len(seen) == 1:
+                    raise app.LoginNeeded("Sign in required", profile)
+                return 0
+            with patch.dict(os.environ, {"AI_SUB_HOME": str(store.home)}), \
+                    patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch.object(sys.stdout, "isatty", return_value=True), \
+                    patch.object(handoff, "policy", return_value={"enabled": True}), \
+                    patch.object(handoff, "supervise", side_effect=launch_run), \
+                    patch.object(app, "login") as login, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(app.main(["claude", "tjm", "--model", "sonnet"]), 0)
+            self.assertEqual(seen, [("tjm", ["--model", "sonnet"])] * 2)
+            self.assertEqual(login.call_args.args[1], chosen)
+            self.assertEqual(store.profile("claude"), default)
+
+    def test_misspelled_shortcut_account_never_runs_or_logs_into_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = app.Store(Path(directory) / "state")
+            store.add("claude", "midwest")
+            with patch.dict(os.environ, {"AI_SUB_HOME": str(store.home)}), \
+                    patch.object(native, "launch") as launch, patch.object(app, "login") as login:
+                with self.assertRaisesRegex(app.UserError, "No such profile"):
+                    app.main(["claude", "tjmm"])
+                launch.assert_not_called()
+                login.assert_not_called()
+                app.main(["claude", "--", "tjm"])
+                self.assertEqual(launch.call_args.args, ("claude", ["--", "tjm"]))
+
     def test_interactive_command_uses_selected_profile_and_keeps_prompt_as_prompt(self):
         with tempfile.TemporaryDirectory() as directory:
             store = app.Store(Path(directory) / "private")
@@ -124,6 +159,7 @@ class NativeShellTests(unittest.TestCase):
                          patch.object(sys.stdin, "isatty", return_value=True), \
                          patch.object(sys.stdout, "isatty", return_value=True), \
                          patch.object(app, "binary", return_value="/native/claude"), \
+                         patch("builtins.input", return_value="work"), \
                          patch.object(subprocess, "run", side_effect=[login_result, status_result]) as run, \
                          patch.object(handoff, "supervise", side_effect=AssertionError("must not supervise login")), \
                          contextlib.redirect_stdout(io.StringIO()):
@@ -145,7 +181,7 @@ class NativeShellTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = app.Store(Path(directory) / "private")
             profile = store.add("claude", "work")
-            for extra in (["auth", "status", "--json"], ["auth", "logout"]):
+            for extra in (["auth", "status", "--json"], ["auth", "logout"], ["logout"]):
                 with self.subTest(extra=extra), \
                      patch.dict(os.environ, {"AI_SUB_HOME": str(store.home), "CLAUDE_CONFIG_DIR": "/other/home",
                                              "ANTHROPIC_API_KEY": "synthetic-fixture"}), \
@@ -155,7 +191,8 @@ class NativeShellTests(unittest.TestCase):
                      patch.object(app, "identity", side_effect=AssertionError("must not check identity")), \
                      patch.object(os, "execvpe") as execute:
                     native.launch("claude", extra)
-                self.assertEqual(execute.call_args.args[1], ["/native/claude", *extra])
+                expected = ["auth", "logout"] if extra == ["logout"] else extra
+                self.assertEqual(execute.call_args.args[1], ["/native/claude", *expected])
                 env = execute.call_args.args[2]
                 self.assertEqual(env["CLAUDE_CONFIG_DIR"], profile["home"])
                 self.assertNotIn("ANTHROPIC_API_KEY", env)

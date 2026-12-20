@@ -9,7 +9,7 @@ export type Account = {
   error: string | null
 }
 
-export type RunInfo = { status: string; pending: string | null; fault: string | null }
+export type RunInfo = { status: string; pending: string | null; afterExit: boolean; fault: string | null }
 
 export type Snapshot = {
   current: string | null

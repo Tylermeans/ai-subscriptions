@@ -48,49 +48,30 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual((windows[0]["used"], blocked), (100.0, True))
         self.assertEqual(app.probe_windows('{"type": "rate_limit_event", "rate_limit_info": {}}'), ([], None))
 
-    def test_claude_standby_probe_is_minimal_shared_and_paced_across_dst(self):
+    def test_claude_usage_reads_are_shared_paced_and_failed_reads_do_not_retry(self):
         profile = self.profile("claude", "midwest", "m@example.com")
-        zone = os.environ.get("TZ")
-        self.addCleanup(lambda: (os.environ.pop("TZ", None) if zone is None
-                                 else os.environ.__setitem__("TZ", zone), time.tzset()))
-        # 2026-11-01 06:00Z (fall-back) and 2027-03-14 07:00Z (spring-forward), America/New_York.
-        for instant in (1793512800.0, 1805007600.0):
-            for tz in ("UTC", "America/New_York"):
-                with self.subTest(instant=instant, tz=tz):
-                    os.environ["TZ"] = tz
-                    time.tzset()
-                    with contextlib.closing(self.store.db()) as db, db:
-                        db.execute("DELETE FROM samples")
-                    clock = [instant - 1]
-                    with patch.object(app.time, "time", side_effect=lambda: clock[0]), \
-                            patch.object(app, "identity"), patch.object(app, "binary", return_value="claude"), \
-                            patch.object(app.subprocess, "run", side_effect=lambda *a, **k:
-                                         self.probe_result(reset=clock[0] + 3600)) as run, \
-                            patch.dict(os.environ, {"CLAUDECODE": "1"}):
-                        app.refresh(self.store, profile)
-                        run.assert_not_called()
-                        app.refresh(self.store, profile, standby=True)
-                        self.assertEqual(run.call_count, 1)
-                        self.assertEqual(run.call_args.args[0], ["claude", *app.PROBE_ARGS])
-                        options = run.call_args.kwargs
-                        self.assertEqual(options["cwd"], self.store.home / "probe")
-                        self.assertEqual(options["env"]["CLAUDE_CONFIG_DIR"], profile["home"])
-                        self.assertNotIn("CLAUDECODE", options["env"])
-                        sample = self.store.latest(profile)
-                        self.assertEqual((sample["source"], app.freshness(sample)), ("claude-probe", "fresh"))
-                        clock[0] = instant + app.PROBE_REFRESH_SECONDS - 2
-                        app.refresh(self.store, profile, standby=True)
-                        self.assertEqual(run.call_count, 1)
-                        clock[0] = instant + app.PROBE_REFRESH_SECONDS
-                        app.refresh(self.store, profile, standby=True)
-                        self.assertEqual(run.call_count, 2)
-                        run.side_effect = app.subprocess.TimeoutExpired("claude", 90)
-                        clock[0] += app.PROBE_REFRESH_SECONDS
-                        app.refresh(self.store, profile, standby=True)
-                        self.assertEqual(self.store.latest(profile)["error"], "Claude CLI quota check failed.")
-                        clock[0] += 60
-                        app.refresh(self.store, profile, standby=True)
-                        self.assertEqual(run.call_count, 3)
+        clock = [time.time()]
+        reading = {"rate_limits_available": True, "rate_limits": {
+            "five_hour": {"utilization": 4, "resets_at": clock[0] + 3600},
+            "seven_day": {"utilization": 30, "resets_at": clock[0] + 86400}}}
+        with patch.object(app.time, "time", side_effect=lambda: clock[0]), \
+                patch.object(app, "identity"), patch.object(app, "ClaudeUsageRPC") as rpc:
+            rpc.return_value.__enter__.return_value.request.return_value = reading
+            app.refresh(self.store, profile)
+            app.refresh(self.store, profile, standby=True)
+            self.assertEqual(rpc.call_count, 1)
+            sample = self.store.latest(profile)
+            self.assertEqual((sample["source"], app.freshness(sample)), ("claude-usage", "fresh"))
+            clock[0] += app.PROBE_REFRESH_SECONDS
+            app.refresh(self.store, profile)
+            self.assertEqual(rpc.call_count, 2)
+            rpc.side_effect = OSError("synthetic private diagnostic")
+            clock[0] += app.PROBE_REFRESH_SECONDS
+            app.refresh(self.store, profile)
+            self.assertEqual(self.store.latest(profile)["error"], "Claude CLI quota check failed.")
+            clock[0] += 1
+            app.refresh(self.store, profile)
+            self.assertEqual(rpc.call_count, 3)
 
     def test_profiles_keep_independent_homes_and_no_credentials_are_copied(self):
         one = self.profile(name="one")

@@ -106,9 +106,7 @@ def eligible(store, current, candidate, threshold):
     if app.freshness(sample) != "fresh" or sample.get("blocked"):
         return False
     windows = sample["windows"]
-    return (any(w["minutes"] == 10080 for w in windows)
-            and any(w["minutes"] and w["minutes"] < 10080 for w in windows)
-            and max(w["used"] for w in windows) < threshold)
+    return app.complete_quota(sample) and max(w["used"] for w in windows) < threshold
 
 
 def manual_eligible(store, current, target):
@@ -149,14 +147,24 @@ def request_switch(store, target_key=None, cancel=False):
     if key == state["profile"]:
         raise app.UserError(f"This session already uses {key}.")
     current = store.profile(*state["profile"].split("/", 1))
+    login_needed = False
     try:
         app.identity(store, target)
+    except app.LoginNeeded:
+        login_needed = True
     except app.UserError as exc:
         raise app.UserError(f"{key}: {exc}") from None
     target = store.profile(provider, name)
-    app.refresh(store, target, standby=True)
-    if not manual_eligible(store, current, target):
+    if not login_needed:
+        app.refresh(store, target, standby=True)
+    if not login_needed and not manual_eligible(store, current, target):
         raise app.UserError(f"{key} is blocked, exhausted, unverified or the same account as this session.")
+    sample = store.latest(current)
+    after_exit = (login_needed or last_known_exhausted(store, current)
+                  or needs_switch(sample, 100) or state.get("recovery_note") is not None)
+    if after_exit and not state.get("exit_switch_supported"):
+        raise app.UserError("This running supervisor needs a restart to switch without model quota. "
+            f"Exit Claude first. Then run: ai-sub login {provider} {name}; ai-sub {provider} {name}")
     prompt = (f"Switching this session to {key}. Take a handoff note so the next session can pick up "
               "where we left off: submit the ai-sub handoff checkpoint now.")
     with run.edit() as data:
@@ -168,9 +176,14 @@ def request_switch(store, target_key=None, cancel=False):
         if not data.get("session_id"):
             raise app.UserError("Lifecycle hooks are not active in this session; restart it through ai-sub.")
         data["pending"] = {"target": key, "fingerprint": fingerprint(target),
-                           "requested": time.time(), "manual": True}
+                           "requested": time.time(), "manual": True, "after_exit": after_exit}
         data.update(status="switch requested", stop_requests=0, ready_until=0, checkpoint=None,
-                    skip_prompt=prompt)
+                    skip_prompt=None if after_exit else prompt)
+    if after_exit:
+        return {"message": f"Ready to move to {key}. Type /exit in Claude. This terminal will "
+                "save the conversation, sign in if needed, and reopen it on the selected account. "
+                "No response from the current model is needed.",
+                "target": key, "prompt": None, "exit_required": True}
     return {"message": f"Taking a handoff note, then continuing on {key}.",
             "target": key, "prompt": prompt}
 
@@ -217,6 +230,7 @@ class Run:
                 stop_requests=0, skip_prompt=prompt, hooks_seen=[], permission_mode=None,
                 initial_permission_mode=None,
                 directory_recovery=None, resume_launch="pending" if resumed else None,
+                exit_switch_supported=True,
                 launch_options=options if options is not None else managed_args(profile["provider"], [])[0],
                 launch_settings=settings or {}, monitor_error=None, fallback_error=None, recovery_note=None)
         return state["attempt"]
@@ -323,6 +337,14 @@ def hook_event(run, payload, attempt):
                     state["checkpoint"] = None
             elif state["initial_permission_mode"] != mode:
                 state["fault"] = "Session permissions changed; restart a managed session to enable handoff."
+        if (event == "Stop" and not payload.get("agent_id") and state["provider"] == "claude"
+                and payload.get("background_tasks") == [] and payload.get("session_crons") == []
+                and not state["agents"]):
+            # A main Stop ends the turn: every foreground tool call of it has returned, and
+            # Claude's own registry lists no background job or cron. A call that a permission
+            # check denied gets PreToolUse and no PostToolUse/PostToolUseFailure, so without
+            # this its id would block every later handoff. Subagent tools wait for SubagentStop.
+            state["tools"] = []
         if event == "SessionStart":
             if state["status"] == "waiting for hooks":
                 state["status"] = "monitoring"
@@ -348,7 +370,7 @@ def hook_event(run, payload, attempt):
                 state["ready_until"] = 0
                 state["checkpoint"] = None
                 state["stop_requests"] = 0
-            return context(event, CHECKPOINT_REQUEST) if state["pending"] else {}, False
+            return context(event, CHECKPOINT_REQUEST) if state["pending"] and not state["pending"].get("after_exit") else {}, False
         if event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
             tool_id = payload.get("tool_use_id")
             if not tool_id:
@@ -361,7 +383,7 @@ def hook_event(run, payload, attempt):
                 state["ready_until"] = 0
                 state["tools"] = sorted(set(state["tools"] + [tool_id]))
                 state["checkpoint"] = None
-                return context(event, CHECKPOINT_REQUEST) if state["pending"] else {}, False
+                return context(event, CHECKPOINT_REQUEST) if state["pending"] and not state["pending"].get("after_exit") else {}, False
             state["tools"] = [t for t in state["tools"] if t != tool_id]
         elif event in ("SubagentStart", "SubagentStop"):
             agent = payload.get("agent_id")
@@ -380,7 +402,8 @@ def hook_event(run, payload, attempt):
                 state["recovery_note"] = ("Exit this CLI, then start ai-sub run with an available profile. "
                     "No task checkpoint was saved; existing repository edits remain in place.")
             # Never infer safety from a rate-limit error or user interruption.
-        elif event == "Stop" and not payload.get("agent_id") and state["pending"] and not state["fault"]:
+        elif (event == "Stop" and not payload.get("agent_id") and state["pending"]
+              and not state["pending"].get("after_exit") and not state["fault"]):
             checkpoint = checkpoint_from(payload.get("last_assistant_message"))
             registry_clear = (state["provider"] != "claude" or
                               (payload.get("background_tasks") == [] and payload.get("session_crons") == []))
@@ -729,7 +752,7 @@ def claim_handoff(store, run):
     """Consume a short Stop-hook lease before signalling only this supervisor's child."""
     with run.edit() as state:
         pending = state.get("pending")
-        if (not pending or not state.get("active") or not state.get("checkpoint") or state.get("fault")
+        if (not pending or pending.get("after_exit") or not state.get("active") or not state.get("checkpoint") or state.get("fault")
                 or state.get("ready_until", 0) < time.time() + 2
                 or state.get("checkpoint_revision") != state["prompt_revision"]
                 or state["tools"] or state["agents"]):
@@ -800,6 +823,48 @@ def replacement_prompt(data, path):
     if data.get("manual"):
         return resume(path)
     return None if checkpoint["task_complete"] or checkpoint["waiting_for_user"] else continuation(path)
+
+
+def prepare_exit_switch(store, run):
+    """After the native child exits, preserve its transcript and repair only the chosen login."""
+    state = run.read()
+    pending = state.get("pending") or {}
+    if not pending.get("manual") or not pending.get("after_exit"):
+        return None
+    if state.get("active"):
+        raise app.UserError("Exit the outgoing CLI before signing in or reopening the conversation.")
+    target = store.profile(*pending["target"].split("/", 1))
+    if fingerprint(target) != pending["fingerprint"] or state.get("fault"):
+        raise app.UserError("Selected account or session permissions changed; restart the account choice.")
+    launch = replacement_launch(state, target)
+    from conversation import save_run
+    conversation = save_run(store, state["id"])
+    with run.edit() as data:
+        data.update(recovery_path=str(conversation.journal), status="preparing selected account")
+    try:
+        try:
+            app.identity(store, target)
+        except app.LoginNeeded:
+            app.login(store, target)
+        target = store.profile(target["provider"], target["name"])
+        app.refresh(store, target, standby=True)
+        current = store.profile(*state["profile"].split("/", 1))
+        if not manual_eligible(store, current, target):
+            raise app.UserError("The selected account is blocked, exhausted, or the same account.")
+    except (app.UserError, OSError, subprocess.SubprocessError) as exc:
+        # Do not let the shell login retry replay the original task or resume flags.
+        raise app.UserError(f"{exc} Saved conversation retained: {conversation.journal}") from None
+    count = conversation.read()["imported_events"]
+    prompt = (f"The user changed accounts after exiting the previous CLI. Read the locally saved "
+        f"conversation at {conversation.journal} and repository instructions. It contains {count} "
+        "recovered native transcript records plus recorded task prompts; it is not a model-authored "
+        "checkpoint or proof that any background job finished. Give a short recap of the task, "
+        "completed work, unresolved approvals and next steps. Do not resume implementation, repeat "
+        "operations, or change files until the user gives fresh direction. Preserve their worktree.")
+    with run.edit() as data:
+        data.pop("handoff_path", None)
+        data.update(pending=None, switches=data.get("switches", 0) + 1)
+    return target, launch, prompt
 
 
 def supervise(store, profile, extra):
@@ -932,6 +997,14 @@ def supervise(store, profile, extra):
                     state["ready_until"] = 0
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, terminal)
             if not target:
+                recovery = prepare_exit_switch(store, run)
+                if recovery:
+                    profile, launch, prompt = recovery
+                    options, settings = launch["options"], launch["settings"]
+                    expected_target = None
+                    print(f"ai-sub: reopening saved context on {app.profile_key(profile)}.",
+                          file=sys.stderr, flush=True)
+                    continue
                 with run.edit() as state:
                     state["status"] = "exited"
                 return child.returncode if child.returncode >= 0 else 128 - child.returncode
