@@ -3,6 +3,7 @@
 import fcntl
 import os
 from ai_sub import Store, chosen_profiles, refresh
+from signins import report_if_due
 
 os.umask(0o077)
 store = Store()
@@ -16,3 +17,8 @@ with open(store.home / "monitor.lock", "w") as lock:
         log.write_text("")
     for profile in chosen_profiles(store, "codex"):
         refresh(store, profile)
+    try:
+        report_if_due(store)
+    except Exception as error:  # never let reporting stop usage sampling
+        with open(log, "a") as stream:
+            stream.write(f"signins: {type(error).__name__}\n")
