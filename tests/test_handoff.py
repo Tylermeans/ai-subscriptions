@@ -1075,6 +1075,16 @@ assert state.get('handoff_path') is None
         self.event("SessionStart", session_id="branch-1", source="resume")
         self.assertEqual(self.reopen("branch-1")[0].read()["allowed_profiles"], ["codex/one"])
 
+    def test_an_in_session_resume_never_widens_another_conversations_limit(self):
+        with h.scope_index(self.store.home) as index:
+            index["conversation-y"] = ["codex/one"]
+        self.limited(["codex/one", "codex/two"])  # conversation X (main-session) allows one and two
+        self.event("SessionStart", session_id="conversation-y", source="resume")  # /resume Y inside X's session
+        self.assertEqual(self.reopen("conversation-y")[0].read()["allowed_profiles"], ["codex/one"])
+        # A limit named on a launch that opens Y does replace Y's record.
+        self.reopen("conversation-y", explicit=["codex/one", "codex/two"])
+        self.assertEqual(self.reopen("conversation-y")[0].read()["allowed_profiles"], ["codex/one", "codex/two"])
+
     def test_only_the_exact_hyphenated_id_counts_as_a_conversation_id(self):
         canonical = "02024e0b-cc94-4dc4-8b67-f9b389f15e05"
         self.assertTrue(h.is_session_id(canonical) and h.is_session_id(canonical.upper()))
@@ -1189,6 +1199,9 @@ while json.loads(run_json.read_text()).get('child_pid') != os.getpid() and time.
             # A literal task shaped like a native command is still the task.
             self.assertEqual(h.supervise(self.store, current, ["--stay", "--", "mcp"]), 0)
             self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", "mcp"])
+            for literal in ("--settings", "--settings={}"):
+                self.assertEqual(h.supervise(self.store, current, ["--stay", "--", literal]), 0)
+                self.assertEqual(json.loads((self.cwd / "argv.json").read_text())[-2:], ["--", literal])
         for literal in ("--help", "login"):
             with self.assertRaisesRegex(app.UserError, "cannot be combined with --resume"):
                 with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):

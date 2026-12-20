@@ -642,7 +642,9 @@ def session_command(store, profile, extra, hooks=None, handoff_settings=None):
     command = [binary(profile["provider"])]
     env = cli_env(store, profile)
     if profile["provider"] == "claude":
-        if any(a == "--settings" or a.startswith("--settings=") for a in extra):
+        # Only options count: after -- an argument is the task's own text (it may even read --settings).
+        options = extra[:extra.index("--")] if "--" in extra else extra
+        if any(a == "--settings" or a.startswith("--settings=") for a in options):
             raise UserError("ai-sub supplies --settings for quota collection; place other settings in the profile home.")
         settings = read_json(Path(profile["home"]) / "settings.json", {})
         previous = settings.get("statusLine") or {}

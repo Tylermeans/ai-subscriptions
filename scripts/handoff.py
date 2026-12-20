@@ -331,16 +331,22 @@ def apply_scope(run, state, session):
         pending = state.get("pending")
         if pending and not pending.get("manual") and not in_scope(state, pending["target"]):
             state.update(pending=None, ready_until=0, status="monitoring")
-    record_scope(run, state, session)
+    # The run's own conversation: a limit this launch named replaces the one recorded for it.
+    record_scope(run, state, session, replace=bool(state.get("scope_explicit")))
 
 
-def record_scope(run, state, session):
-    """Record a limited run's limit against a native session id it uses (once per id)."""
+def record_scope(run, state, session, replace=False):
+    """Record a limited run's limit against a native session id it uses (once per id).
+
+    A conversation that already has a record keeps it unless replace (a limit named on the launch that opened it):
+    switching to another saved conversation inside a session (/resume) never widens that conversation's own limit.
+    """
     allowed = state.get("allowed_profiles")
     if allowed is not None and session not in state.get("scoped_sessions", []):
         with scope_index(run.directory.parent.parent) as index:
             if index is not None:
-                index[session] = list(allowed)
+                if replace or not isinstance(index.get(session), list):
+                    index[session] = list(allowed)
                 state["scoped_sessions"] = [*state.get("scoped_sessions", []), session]
 
 
