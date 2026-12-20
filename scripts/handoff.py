@@ -406,6 +406,10 @@ def hook_event(run, payload, attempt):
         if event != "SessionStart" and state.get("resume_launch") == "pending":
             state["resume_launch"] = "bound"
         apply_scope(run, state, session)
+        if event == "SessionStart" and "conversation_scope" in state:
+            # Back in the run's own conversation after an in-session switch: its own limit is the open one again.
+            allowed = state.get("allowed_profiles")
+            state["conversation_scope"] = None if allowed is None else list(allowed)
         # Hook cwd is where this event ran, including shell cd and isolated
         # subagents. It is not the managed session's identity. The attempt and
         # session checks above bind events; cwd stays pinned to the launch directory.

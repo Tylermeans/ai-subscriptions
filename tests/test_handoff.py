@@ -1106,6 +1106,15 @@ assert state.get('handoff_path') is None
                     h.poll_quota(self.store, reopened, self.one, attempt)
                 self.assertIsNone(reopened.read()["pending"])
 
+    def test_returning_to_the_runs_own_conversation_restores_its_limit_for_later_branches(self):
+        with h.scope_index(self.store.home) as index:
+            index["conversation-y"] = ["codex/one", "codex/two"]
+        self.limited(["codex/one"])                                                   # X: --stay
+        self.event("SessionStart", session_id="conversation-y", source="resume")      # /resume Y (wider)
+        self.event("SessionStart", session_id="main-session", source="resume")        # back to X
+        self.event("SessionStart", session_id="branch-z", source="resume")            # /branch X into Z
+        self.assertEqual(self.reopen("branch-z")[0].read()["allowed_profiles"], ["codex/one"])
+
     def test_only_the_exact_hyphenated_id_counts_as_a_conversation_id(self):
         canonical = "02024e0b-cc94-4dc4-8b67-f9b389f15e05"
         self.assertTrue(h.is_session_id(canonical) and h.is_session_id(canonical.upper()))
