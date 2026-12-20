@@ -1069,6 +1069,26 @@ assert state.get('handoff_path') is None
             self.assertIsNone(h.claim_handoff(self.store, self.run))
         self.assertIsNone(self.run.read()["pending"])
 
+    def test_an_in_session_branch_of_a_limited_run_keeps_the_limit_when_resumed(self):
+        self.limited(["codex/one"])
+        # A native /branch inside the running session starts a new conversation id.
+        self.event("SessionStart", session_id="branch-1", source="resume")
+        self.assertEqual(self.reopen("branch-1")[0].read()["allowed_profiles"], ["codex/one"])
+
+    def test_only_the_exact_hyphenated_id_counts_as_a_conversation_id(self):
+        canonical = "02024e0b-cc94-4dc4-8b67-f9b389f15e05"
+        self.assertTrue(h.is_session_id(canonical) and h.is_session_id(canonical.upper()))
+        for name in ("a" * 32, "{" + canonical + "}", "urn:uuid:" + canonical, "Cardex report", None):
+            self.assertFalse(h.is_session_id(name), name)
+        self.limited(["codex/one"])
+        named, _ = self.reopen("fork-5", source="fork", parent="a" * 32, fork=True)
+        self.assertEqual(named.read()["allowed_profiles"], ["codex/one"])  # a name, not an id: stays
+        # A differently cased real id still finds its record.
+        with h.scope_index(self.store.home) as index:
+            index[canonical] = ["codex/one", "codex/two"]
+        cased, _ = self.reopen("fork-6", source="fork", parent=canonical.upper(), fork=True)
+        self.assertEqual(cased.read()["allowed_profiles"], ["codex/one", "codex/two"])
+
     def test_resume_parent_reads_every_resume_spelling(self):
         self.assertEqual(h.resume_parent(["--resume", "abc", "--fork-session"]), ("abc", True))
         self.assertEqual(h.resume_parent(["-rabc"]), ("abc", False))

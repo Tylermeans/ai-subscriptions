@@ -288,12 +288,12 @@ def scope_index(home):
             app.write_json(path, data)
 
 
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
 def is_session_id(value):
-    try:
-        uuid.UUID(str(value))
-        return True
-    except ValueError:
-        return False
+    """An exact native conversation id (the hyphenated UUID form the CLIs write), never a name that parses as one."""
+    return isinstance(value, str) and SESSION_ID.fullmatch(value) is not None
 
 
 def in_scope(state, key):
@@ -315,7 +315,8 @@ def apply_scope(run, state, session):
         state["scope_resolved"] = True
         if not state.get("scope_explicit"):
             with scope_index(home) as index:
-                ids = [session] + ([state["resume_parent"]] if state.get("resume_parent") else [])
+                parent = state.get("resume_parent")
+                ids = [session] + ([parent.lower()] if is_session_id(parent) else [])
                 found = None if index is None else next((index[i] for i in ids if isinstance(index.get(i), list)), None)
             # A fork whose parent is not an exact conversation id (a picker, or a --resume search) cannot be matched to
             # a record: while any limit is recorded on this machine it stays. An exact id with no record was not
@@ -330,9 +331,14 @@ def apply_scope(run, state, session):
         pending = state.get("pending")
         if pending and not pending.get("manual") and not in_scope(state, pending["target"]):
             state.update(pending=None, ready_until=0, status="monitoring")
+    record_scope(run, state, session)
+
+
+def record_scope(run, state, session):
+    """Record a limited run's limit against a native session id it uses (once per id)."""
     allowed = state.get("allowed_profiles")
     if allowed is not None and session not in state.get("scoped_sessions", []):
-        with scope_index(home) as index:
+        with scope_index(run.directory.parent.parent) as index:
             if index is not None:
                 index[session] = list(allowed)
                 state["scoped_sessions"] = [*state.get("scoped_sessions", []), session]
@@ -364,6 +370,10 @@ def hook_event(run, payload, attempt):
                 state["session_id"] = session
                 state["resume_launch"] = "bound"
             else:
+                if event == "SessionStart":
+                    # An in-session branch, fork or /clear is a new conversation of this limited run: it keeps the
+                    # limit when it is resumed later, although handoffs are suspended for this run now.
+                    record_scope(run, state, session)
                 if event == "SessionStart" and source in ("clear", *RESUMED_SOURCES):
                     state["fault"] = ("Native session changed; exit and start a managed run for this "
                                       "conversation again (Claude: claude --resume).")
